@@ -20,16 +20,18 @@ DESTINATION_NATIVE_CARGO = {
     "crates/audio/audio-karaoke-formats/Cargo.toml",
     "crates/audio/audio-karaoke-pipeline/Cargo.toml",
 }
+# moenarch crates use caret X.Y ranges so Cargo can unify one version across
+# consumers (owner decision 2026-12-01); Cargo.lock pins the exact build.
 EXPECTED_EXTERNAL = {
-    "audio-contracts": ("moenarch-audio-contracts", "=0.2.0"),
-    "data-inversion-core": ("moenarch-data-inversion-core", "=0.2.1"),
-    "jobs-core": ("moenarch-jobs-core", "=0.1.3"),
-    "math-signal-core": ("moenarch-math-signal-core", "=0.2.1"),
-    "media-core": ("moenarch-media-core", "=0.2.0"),
-    "model-runtime": ("moenarch-model-runtime", "=0.2.0"),
-    "runtime-core": ("moenarch-runtime-core", "=0.2.2"),
-    "runtime-onnx": ("moenarch-runtime-onnx", "=0.1.2"),
-    "tensor-data": ("moenarch-tensor-data", "=0.2.1"),
+    "audio-contracts": ("moenarch-audio-contracts", "0.2"),
+    "data-inversion-core": ("moenarch-data-inversion-core", "0.2"),
+    "jobs-core": ("moenarch-jobs-core", "0.1"),
+    "math-signal-core": ("moenarch-math-signal-core", "0.2"),
+    "media-core": ("moenarch-media-core", "0.2"),
+    "model-runtime": ("moenarch-model-runtime", "0.2"),
+    "runtime-core": ("moenarch-runtime-core", "0.2"),
+    "runtime-onnx": ("moenarch-runtime-onnx", "0.1"),
+    "tensor-data": ("moenarch-tensor-data", "0.2"),
 }
 FORBIDDEN = (
     "video-analysis-ffmpeg",
@@ -254,7 +256,7 @@ def main() -> int:
     for alias, (package, version) in EXPECTED_EXTERNAL.items():
         spec = workspace_dependencies.get(alias)
         if not isinstance(spec, dict) or spec.get("package") != package or spec.get("version") != version:
-            errors.append(f"external dependency {alias} must be exact {package} {version}")
+            errors.append(f"external dependency {alias} must be {package} {version}")
         elif "path" in spec or "git" in spec:
             errors.append(f"external dependency {alias} must be registry-only")
 

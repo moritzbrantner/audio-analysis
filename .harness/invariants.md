@@ -9,7 +9,7 @@
 
 ## INV-002 — External capability seams are registry-only
 
-- Requirement: Destination-owned dependencies remain local; foundation and NLP dependencies use exact registry coordinates.
+- Requirement: Destination-owned dependencies remain local; foundation and NLP dependencies use registry coordinates with caret `X.Y` ranges so Cargo can unify one version across consumers (owner decision 2026-12-01); `Cargo.lock` pins the exact build.
 - Forbidden behavior: sibling paths, Git dependencies, visual ingest/FFmpeg edges, or the broad UI workspace dependency.
 - Authority/source: repo:CONTEXT.md
 - Required evidence: contract, static

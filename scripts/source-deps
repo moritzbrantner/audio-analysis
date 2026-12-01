@@ -23,11 +23,44 @@ run_tooling() {
   exit 2
 }
 
+# The fingerprint covers the source-mode overrides only: the committed
+# declaration (.coding-tooling.source-deps.json) and how the activated lock
+# resolves each declared crate (local path, version, dependency names). Registry
+# entries are excluded, so a Renovate bump or lock maintenance of the committed
+# registry Cargo.lock passes on its own, while changing the source revision, the
+# declared crates or their manifests stays a deliberate fingerprint refresh.
 source_lock_hash() {
   python3 - <<'PY'
+import json
+import tomllib
 from hashlib import sha256
 from pathlib import Path
-print(sha256(Path("Cargo.lock").read_bytes()).hexdigest())
+
+declaration = json.loads(Path(".coding-tooling.source-deps.json").read_text())
+declared = {patch["package"] for patch in declaration["cargo"]["patches"]}
+lock = tomllib.loads(Path("Cargo.lock").read_text())
+
+resolved = []
+for package in lock.get("package", []):
+    if package["name"] not in declared:
+        continue
+    resolved.append(
+        {
+            "name": package["name"],
+            "version": package["version"],
+            # Source-mode crates resolve to local paths and carry no source key.
+            "source": package.get("source"),
+            # Keep only dependency names: the versions they resolve to are
+            # registry state, which Renovate owns.
+            "dependencies": sorted({dep.split(" ", 1)[0] for dep in package.get("dependencies", [])}),
+        }
+    )
+
+material = {
+    "declaration": declaration,
+    "resolved": sorted(resolved, key=lambda entry: (entry["name"], entry["version"])),
+}
+print(sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode()).hexdigest())
 PY
 }
 
@@ -71,11 +104,16 @@ case "$action" in
       cp "$backup" "$root/Cargo.lock"
       rm -f "$backup"
       printf 'source dependency lock fingerprint mismatch\nexpected: %s\nactual:   %s\n' "$expected" "$actual" >&2
-      printf '%s\n' "refresh the source baseline deliberately before continuing" >&2
+      printf '%s\n' "the source-mode declaration or the declared crates changed; if that is intended, write the actual value to .coding-tooling.source-lock.sha256" >&2
       exit 1
     fi
 
     printf 'source dependency lock: verified (%s)\n' "$actual"
+    ;;
+
+  fingerprint)
+    # Print the source-mode fingerprint of the current (activated) Cargo.lock.
+    source_lock_hash
     ;;
 
   deactivate)

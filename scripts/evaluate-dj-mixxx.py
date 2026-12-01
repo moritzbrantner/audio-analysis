@@ -204,7 +204,8 @@ def capture_references(cases: list[dict], config: dict, image: str, output: path
 def source_identity() -> dict:
     source_lock = goldens.sha256(ROOT / "Cargo.lock")
     expected = (ROOT / ".coding-tooling.source-lock.sha256").read_text().strip()
-    if not (ROOT / ".cargo/config.toml").exists() or source_lock != expected:
+    actual = subprocess.check_output(["bash", "scripts/source-deps", "fingerprint"], cwd=ROOT, text=True, timeout=60).strip()
+    if not (ROOT / ".cargo/config.toml").exists() or actual != expected:
         raise RuntimeError("activate the exact reviewed source graph before benchmarking")
     patches = json.loads((ROOT / ".coding-tooling.source-deps.json").read_text())["cargo"]["patches"]
     revisions = {item["rev"] for item in patches}

@@ -55,7 +55,7 @@ audio-karaoke-pipeline = { package = "moenarch-audio-karaoke-pipeline", version 
 # may override these coordinates through .coding-tooling.source-deps.json.
 audio-contracts = { package = "moenarch-audio-contracts", version = "0.2" }
 data-inversion-core = { package = "moenarch-data-inversion-core", version = "0.2" }
-jobs-core = { package = "moenarch-jobs-core", version = "0.1" }
+jobs-core = { package = "moenarch-jobs-core", version = "0.2" }
 math-signal-core = { package = "moenarch-math-signal-core", version = "0.2" }
 media-core = { package = "moenarch-media-core", version = "0.2" }
 model-runtime = { package = "moenarch-model-runtime", version = "0.2" }

@@ -101,3 +101,30 @@ external-tool execution.
 - `video-analysis-core`
 - `audio-analysis-fourier`
 - `audio-analysis-processing`
+
+## Spectral work and storage
+
+Use `spectral::visit_spectrogram` to reduce a finite slice one frame at a time.
+The callback borrows the current frame. Keep summaries or a small history if
+needed. Call `StftConfig::frame_starts(samples.len())?.len()` to reserve one
+output per frame. Use `spectrogram` for callers that need all spectra at once.
+
+For N samples, FFT width W and hop H, the number of complete frames is zero
+when N < W and 1 + floor((N − W) / H) otherwise. Optional padding adds at most
+one frame, at zero for short clips or the last hop for uncovered tails. Let
+F include that frame and B = floor(W / 2) + 1.
+
+- The scan performs F transforms and writes F × B bins, including silent
+  windows. Transform work is O(F × W log W) for power-of-two widths W ≥ 2.
+- A nonempty visitor scan grows the bin vector once and holds B live bins.
+  It also reuses one W-element complex input and the FFT's scratch space.
+  `SpectrogramWork` measures vector growth and live bin counts. It excludes
+  FFT planning, callback allocations, input storage and process RSS.
+- Collecting the full spectrogram retains F × B bins. Feature extraction
+  retains F summaries and F × M output energies for M optional mel bands.
+  Neither API performs incremental decoding or discards frames to meet a budget.
+
+Run `cargo test --locked -p moenarch-audio-analysis-core spectral::tests`.
+The growth test varies frame count (1, 8, 64), width (64, 256, 1024) and
+signal density independently. The tail test compares overlapping windows,
+a final transient and short clips against separate transforms at known offsets.

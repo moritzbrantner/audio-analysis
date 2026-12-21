@@ -122,3 +122,30 @@ plus consumer and audio-analysis revisions.
 - `audio-analysis-core`
 - `audio-analysis-fourier`
 - `audio-analysis-pitch`
+
+## Whole-track processing costs
+
+The [core STFT scan](../audio-analysis-core/README.md#spectral-work-and-storage)
+feeds band energy, chroma and flux in frame order. Flux retains one previous
+log magnitude per bin. The separate complex-difference pass uses its own
+phase history and hop schedule. Both still read a finite decoded recording.
+For F analysis frames, the rhythm pipeline stores O(F) novelty values and
+descriptors in addition to the PCM and transform workspace.
+
+Tempo scoring compares each of L admissible lags against up to F frames.
+It sorts P local peaks before rescoring selected paths. The global search
+requests at most 24 raw candidates. Local trajectory transitions can compare
+every candidate in adjacent blocks, quadratic in candidates per block.
+Section means use two binary searches on ordered frame timestamps and visit
+only the K descriptors in the half-open interval, O(log F + K). Labeling S
+sections can still make O(S²) prototype comparisons if each is distinct.
+
+Run `python3 scripts/dj-oracle.py gate` to check the 18 pinned tracks against
+the existing beat, tempo, key and section references. Keep the known gaps
+independent of work counts. For a paired peak-RSS comparison, run the following
+on each release binary with the same downloaded input and compare its JSON.
+
+```sh
+/usr/bin/time -f 'peak KiB %M' target/release/examples/dj_analyze \
+  target/dj-goldens/MJ-PIA*.ogg > /tmp/track.json
+```

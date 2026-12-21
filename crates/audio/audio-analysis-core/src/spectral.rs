@@ -196,7 +196,7 @@ impl FourierTransform {
     /// Returns analyze samples.
     pub fn analyze_samples(&self, samples: &[f32], sample_rate: u32) -> Result<Spectrum> {
         let mut scratch = SpectralScratch::new(self.fft_size);
-        self.analyze_samples_with_scratch(samples, sample_rate, &mut scratch)
+        self.analyze_samples_with_scratch(samples, sample_rate, &mut scratch, Vec::new())
     }
 
     fn analyze_samples_with_scratch(
@@ -204,6 +204,7 @@ impl FourierTransform {
         samples: &[f32],
         sample_rate: u32,
         scratch: &mut SpectralScratch,
+        mut bins: Vec<SpectrumBin>,
     ) -> Result<Spectrum> {
         if sample_rate == 0 {
             return Err(DetectError::InvalidAudioFormat {
@@ -217,21 +218,23 @@ impl FourierTransform {
 
         let scale = 1.0 / self.fft_size as f32;
         let bin_hz = sample_rate as f32 / self.fft_size as f32;
-        let bins = scratch
-            .buffer
-            .iter()
-            .take(self.fft_size / 2 + 1)
-            .enumerate()
-            .map(|(index, value)| {
-                let magnitude = value.norm() * scale;
-                SpectrumBin {
-                    index,
-                    frequency_hz: index as f32 * bin_hz,
-                    magnitude,
-                    power: magnitude * magnitude,
-                }
-            })
-            .collect();
+        bins.clear();
+        bins.extend(
+            scratch
+                .buffer
+                .iter()
+                .take(self.fft_size / 2 + 1)
+                .enumerate()
+                .map(|(index, value)| {
+                    let magnitude = value.norm() * scale;
+                    SpectrumBin {
+                        index,
+                        frequency_hz: index as f32 * bin_hz,
+                        magnitude,
+                        power: magnitude * magnitude,
+                    }
+                }),
+        );
 
         Ok(Spectrum {
             sample_rate,
@@ -288,6 +291,28 @@ impl StftConfig {
         self
     }
 
+    /// Sample offsets for complete windows and the optional final padded window.
+    /// Use the iterator's length to reserve per-frame outputs before scanning.
+    pub fn frame_starts(
+        &self,
+        sample_count: usize,
+    ) -> Result<impl ExactSizeIterator<Item = usize> + '_> {
+        let full = FrameSpec::new(self.fft_size, self.hop_size)?.frame_count(sample_count);
+        let partial = self.pad_final_frame
+            && sample_count > 0
+            && (full == 0 || (full - 1) * self.hop_size + self.fft_size < sample_count);
+        Ok((0..full + usize::from(partial)).map(move |index| {
+            if index < full {
+                index * self.hop_size
+            } else if sample_count <= self.fft_size {
+                0
+            } else {
+                // Preserve the last-hop tail policy even for overlapping windows.
+                ((sample_count - 1) / self.hop_size) * self.hop_size
+            }
+        }))
+    }
+
     /// Returns pad final frame.
     pub fn pad_final_frame(mut self, pad_final_frame: bool) -> Self {
         self.pad_final_frame = pad_final_frame;
@@ -306,46 +331,89 @@ pub struct SpectrogramFrame {
     pub spectrum: Spectrum,
 }
 
-/// Returns spectrogram.
+/// Work observed during one finite STFT scan. Excludes callback-owned storage
+/// and the FFT planner's internal allocations.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SpectrogramWork {
+    /// Completed windowed forward transforms.
+    pub transforms: usize,
+    /// Spectrum bins written across all frames, including DC and Nyquist.
+    pub bins_written: u128,
+    /// Frames that grew the spectrum vector's backing storage.
+    pub bin_buffer_growths: usize,
+    /// Largest number of live bins in the scanner's reusable vector.
+    pub peak_bins: usize,
+}
+
+/// Visit each frame while borrowing a single reusable spectrum. Input is a
+/// finite slice. Copy only values that must survive the callback. Padding and
+/// timestamps match [`spectrogram`].
+pub fn visit_spectrogram(
+    samples: &[f32],
+    sample_rate: u32,
+    config: &StftConfig,
+    mut visit: impl FnMut(&SpectrogramFrame),
+) -> Result<SpectrogramWork> {
+    scan_spectrogram(samples, sample_rate, config, |frame| visit(frame))
+}
+
+/// Collect all spectra. Prefer [`visit_spectrogram`] for reductions.
 pub fn spectrogram(
     samples: &[f32],
     sample_rate: u32,
     config: &StftConfig,
 ) -> Result<Vec<SpectrogramFrame>> {
-    let transform = FourierTransform::with_window(config.fft_size, config.window)?;
-    let spec = FrameSpec::new(config.fft_size, config.hop_size)?;
-    let mut scratch = SpectralScratch::new(config.fft_size);
-    let mut frames = Vec::new();
-
-    for (start_sample, frame) in spec.frames(samples) {
+    let mut frames = Vec::with_capacity(config.frame_starts(samples.len())?.len());
+    scan_spectrogram(samples, sample_rate, config, |frame| {
+        // Transfer ownership without copying bins. The visitor path keeps them.
         frames.push(SpectrogramFrame {
-            start_sample,
-            start_seconds: start_sample as f64 / sample_rate as f64,
-            spectrum: transform.analyze_samples_with_scratch(frame, sample_rate, &mut scratch)?,
-        });
-    }
-
-    let needs_partial = config.pad_final_frame
-        && !samples.is_empty()
-        && (frames.is_empty()
-            || (frames.last().unwrap().start_sample + config.fft_size < samples.len()));
-    if needs_partial {
-        let start_sample = if samples.len() <= config.fft_size {
-            0
-        } else {
-            ((samples.len() - 1) / config.hop_size) * config.hop_size
-        };
-        frames.push(SpectrogramFrame {
-            start_sample,
-            start_seconds: start_sample as f64 / sample_rate as f64,
-            spectrum: transform.analyze_samples_with_scratch(
-                &samples[start_sample..],
+            start_sample: frame.start_sample,
+            start_seconds: frame.start_seconds,
+            spectrum: Spectrum {
                 sample_rate,
-                &mut scratch,
-            )?,
+                fft_size: config.fft_size,
+                bins: std::mem::take(&mut frame.spectrum.bins),
+            },
         });
-    }
+    })?;
     Ok(frames)
+}
+
+fn scan_spectrogram(
+    samples: &[f32],
+    sample_rate: u32,
+    config: &StftConfig,
+    mut visit: impl FnMut(&mut SpectrogramFrame),
+) -> Result<SpectrogramWork> {
+    let transform = FourierTransform::with_window(config.fft_size, config.window)?;
+    let starts = config.frame_starts(samples.len())?;
+    let mut work = SpectrogramWork::default();
+    if starts.len() == 0 {
+        return Ok(work);
+    }
+    let mut scratch = SpectralScratch::new(config.fft_size);
+    let mut bins = Vec::new();
+    for start_sample in starts {
+        let capacity = bins.capacity();
+        let spectrum = transform.analyze_samples_with_scratch(
+            &samples[start_sample..],
+            sample_rate,
+            &mut scratch,
+            bins,
+        )?;
+        work.transforms += 1;
+        work.bins_written += spectrum.bins.len() as u128;
+        work.bin_buffer_growths += usize::from(spectrum.bins.capacity() > capacity);
+        work.peak_bins = work.peak_bins.max(spectrum.bins.len());
+        let mut frame = SpectrogramFrame {
+            start_sample,
+            start_seconds: start_sample as f64 / sample_rate as f64,
+            spectrum,
+        };
+        visit(&mut frame);
+        bins = frame.spectrum.bins;
+    }
+    Ok(work)
 }
 
 /// Returns zero crossing rate.
@@ -419,25 +487,23 @@ pub fn spectral_feature_frames(
 ) -> Result<Vec<SpectralFeatureFrame>> {
     options.validate()?;
     let config = StftConfig::new(options.fft_size, options.hop_size)?;
-    let frames = spectrogram(samples, options.sample_rate, &config)?;
-    Ok(frames
-        .iter()
-        .map(|frame| {
-            let features = frame.spectrum.features();
-            SpectralFeatureFrame {
-                start_seconds: frame.start_seconds as f32,
-                centroid_hz: features.centroid_hz,
-                bandwidth_hz: features.bandwidth_hz,
-                rolloff_hz: features.rolloff_hz,
-                flatness: features.flatness,
-                energy: frame.spectrum.bins.iter().map(|bin| bin.power).sum(),
-                mel_bands: options
-                    .mel_band_count
-                    .map(|count| mel_style_bands(&frame.spectrum, count))
-                    .unwrap_or_default(),
-            }
-        })
-        .collect())
+    let mut frames = Vec::with_capacity(config.frame_starts(samples.len())?.len());
+    visit_spectrogram(samples, options.sample_rate, &config, |frame| {
+        let features = frame.spectrum.features();
+        frames.push(SpectralFeatureFrame {
+            start_seconds: frame.start_seconds as f32,
+            centroid_hz: features.centroid_hz,
+            bandwidth_hz: features.bandwidth_hz,
+            rolloff_hz: features.rolloff_hz,
+            flatness: features.flatness,
+            energy: frame.spectrum.bins.iter().map(|bin| bin.power).sum(),
+            mel_bands: options
+                .mel_band_count
+                .map(|count| mel_style_bands(&frame.spectrum, count))
+                .unwrap_or_default(),
+        });
+    })?;
+    Ok(frames)
 }
 
 fn mel_style_bands(spectrum: &Spectrum, band_count: usize) -> Vec<f32> {
@@ -723,6 +789,76 @@ mod tests {
         let frames = spectrogram(&vec![0.0; 300], 48_000, &config).unwrap();
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[1].start_sample, 256);
+    }
+
+    #[test]
+    fn stft_scan_work_scales_with_windows_and_bins_not_signal_density() {
+        for fft in [64, 256, 1024] {
+            for windows in [1, 8, 64] {
+                let hop = 32;
+                let len = fft + hop * (windows - 1);
+                let config = StftConfig::new(fft, hop).unwrap();
+                for samples in [vec![0.0; len], white_noise(239, len)] {
+                    let mut seen = 0;
+                    let mut first_buffer = None;
+                    let work = visit_spectrogram(&samples, 8_000, &config, |frame| {
+                        assert_eq!(frame.start_sample, seen * hop);
+                        let buffer = frame.spectrum.bins.as_ptr();
+                        assert_eq!(*first_buffer.get_or_insert(buffer), buffer);
+                        seen += 1;
+                    })
+                    .unwrap();
+                    let bins = fft / 2 + 1;
+                    assert_eq!(seen, windows);
+                    assert_eq!(
+                        work,
+                        SpectrogramWork {
+                            transforms: windows,
+                            bins_written: (windows * bins) as u128,
+                            bin_buffer_growths: 1,
+                            peak_bins: bins,
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_transients_and_short_tails_match_independent_transforms() {
+        let config = StftConfig::new(256, 64).unwrap().pad_final_frame(true);
+        let fft = FourierTransform::new(256).unwrap();
+        for (len, starts) in [
+            (0, vec![]),
+            (7, vec![0]),
+            (320, vec![0, 64]),
+            (321, vec![0, 64, 320]),
+        ] {
+            let mut samples = white_noise(239, len);
+            if let Some(last) = samples.last_mut() {
+                *last = 1.0;
+            }
+            let expected: Vec<_> = starts
+                .iter()
+                .map(|&start| SpectrogramFrame {
+                    start_sample: start,
+                    start_seconds: start as f64 / 8_000.0,
+                    spectrum: fft.analyze_samples(&samples[start..], 8_000).unwrap(),
+                })
+                .collect();
+            let mut seen = 0;
+            let work = visit_spectrogram(&samples, 8_000, &config, |frame| {
+                assert_eq!(frame, &expected[seen]);
+                seen += 1;
+            })
+            .unwrap();
+            assert_eq!(seen, expected.len());
+            assert_eq!(work.transforms, seen);
+            assert_eq!(work.bins_written, (seen * 129) as u128);
+            assert_eq!(work.bin_buffer_growths, usize::from(seen > 0));
+            assert_eq!(work.peak_bins, if seen == 0 { 0 } else { 129 });
+            assert_eq!(spectrogram(&samples, 8_000, &config).unwrap(), expected);
+        }
     }
 
     #[test]

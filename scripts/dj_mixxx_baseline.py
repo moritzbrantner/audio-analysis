@@ -8,6 +8,17 @@ import math
 import pathlib
 
 
+# Recorded build provenance. Differences are reported, never a comparison failure:
+# code, dependency and toolchain changes are exactly what the independent-oracle
+# regression gate measures.
+PROVENANCE_FIELDS = ["cargoLockSha256", "rustCompiler", "foundationRevision", "harnessSha256",
+                     "manifestSha256", "corpusManifestSha256", "pythonVersion"]
+
+
+def measurement_config(config: dict) -> dict:
+    return dict(beatToleranceSeconds=config["beatToleranceSeconds"], tempoToleranceRelative=config["tempoToleranceRelative"])
+
+
 def independent_measurements(report: dict) -> dict:
     cases = {case["name"]: case for case in report["cases"]}
     measurements = {}
@@ -46,6 +57,7 @@ def establish_baseline(report: dict, path: pathlib.Path) -> dict:
         "claimBoundary": "These are measured independent-oracle results, including known failures. Model agreement is not an accuracy gate.",
         "source": report["audioSource"], "referenceRuntime": report["runtime"],
         "inputSha256": {case["name"]: case["sha256"] for case in report["cases"]},
+        "measurementConfig": measurement_config(report["config"]),
         "noiseThresholds": {
             "beatF1Absolute": 0.02, "beatF1Relative": 0.03,
             "tempoIntervalAbsoluteBpm": 1.0, "tempoIntervalRelative": 0.05,
@@ -60,18 +72,35 @@ def establish_baseline(report: dict, path: pathlib.Path) -> dict:
     return dict(status="established", path=str(path), baselineSha256=hashlib.sha256(path.read_bytes()).hexdigest(), regressions=[])
 
 
-def compare_baseline(report: dict, path: pathlib.Path) -> dict:
-    if not report["coverage"]["fullCorpus"] or not report["coverage"]["authoredIncluded"]:
-        return dict(status="focused-no-accuracy-gate", regressions=[])
+def load_baseline(path: pathlib.Path) -> dict:
     baseline = json.loads(path.read_text())
     if baseline.get("schemaVersion") != "audio-analysis-dj-mixxx-baseline/v1":
         raise RuntimeError("unsupported Mixxx accuracy baseline")
-    inputs = {case["name"]: case["sha256"] for case in report["cases"]}
+    return baseline
+
+
+def check_comparable(baseline: dict, inputs: dict, config: dict) -> None:
+    """Reject a non-comparable measurement; cheap enough to run before any capture.
+
+    Only what defines a measurement gates comparison: the exact input audio and
+    the scoring tolerances. Oracle identity is checked per case afterwards.
+    """
     if inputs != baseline["inputSha256"]:
         raise RuntimeError("benchmark inputs differ from the baseline; review a deliberate baseline update")
-    for field in ["cargoLockSha256", "buildProfile", "rustCompiler", "harnessSha256", "manifestSha256", "corpusManifestSha256"]:
-        if report["audioSource"][field] != baseline["source"][field]:
-            raise RuntimeError(f"benchmark {field} differs from the baseline; review a deliberate baseline update")
+    if measurement_config(config) != baseline.get("measurementConfig"):
+        raise RuntimeError("benchmark scoring tolerances differ from the baseline; review a deliberate baseline update")
+
+
+def provenance_drift(source: dict, baseline: dict) -> list[str]:
+    recorded = baseline["source"]
+    return sorted(field for field in PROVENANCE_FIELDS if source.get(field) != recorded.get(field))
+
+
+def compare_baseline(report: dict, path: pathlib.Path) -> dict:
+    if not report["coverage"]["fullCorpus"] or not report["coverage"]["authoredIncluded"]:
+        return dict(status="focused-no-accuracy-gate", regressions=[])
+    baseline = load_baseline(path)
+    check_comparable(baseline, {case["name"]: case["sha256"] for case in report["cases"]}, report["config"])
     actual = independent_measurements(report)
     expected = baseline["independentMeasurements"]
     if set(actual) != set(expected):
@@ -105,4 +134,5 @@ def compare_baseline(report: dict, path: pathlib.Path) -> dict:
     equivalent = all(runtime[key] == old_runtime[key] for key in ["mixxxBinarySha256", "packagesSha256", "architecture"])
     return dict(status="regression" if regressions else "passed", baselineSha256=hashlib.sha256(path.read_bytes()).hexdigest(),
                 sourceRevision=baseline["source"]["revision"], mixxxRuntimeEquivalent=equivalent,
+                provenanceDrift=provenance_drift(report["audioSource"], baseline),
                 independentOracleCount=len(expected), regressions=regressions)

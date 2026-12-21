@@ -19,7 +19,7 @@ import tempfile
 
 from dj_benchmark_cases import generate_case
 from dj_mixxx_reference import capture_job
-from dj_mixxx_baseline import compare_baseline, establish_baseline
+from dj_mixxx_baseline import check_comparable, compare_baseline, establish_baseline, load_baseline
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -232,6 +232,28 @@ def source_identity() -> dict:
     )
 
 
+def authored_cases(config: dict) -> list[dict]:
+    # Inputs stay in the repository's ignored target cache so they can be mounted
+    # read-only at one stable path in the isolated reference runtime.
+    generated = ROOT / "target/dj-goldens/mixxx-authored"
+    generated.mkdir(parents=True, exist_ok=True)
+    cases = []
+    for spec in config["authoredCases"]:
+        case = generate_case(spec, generated)
+        case["sha256"] = goldens.sha256(pathlib.Path(case["path"]))
+        case["license"] = "repository-authored"
+        cases.append(case)
+    return cases
+
+
+def check_baseline(config: dict, corpus) -> dict:
+    """Capture-free preflight: is a full run comparable with the committed baseline?"""
+    inputs = {fixture.name: fixture.sha256 for fixture in corpus.fixtures}
+    inputs.update({case["name"]: case["sha256"] for case in authored_cases(config)})
+    check_comparable(load_baseline(BASELINE), inputs, config)
+    return dict(status="comparable", inputCount=len(inputs))
+
+
 def write_markdown(report: dict, path: pathlib.Path) -> None:
     lines = ["# Mixxx comparison benchmark", "", report["claimBoundary"], "",
              f"Audio source: `{report['audioSource']['revision']}`. Mixxx: `{report['runtime']['mixxxPackageVersion']}`.", "",
@@ -248,7 +270,11 @@ def write_markdown(report: dict, path: pathlib.Path) -> None:
         authored = row["metrics"].get("authored")
         if authored:
             lines.append(f"| {row['case']} | {row['profile']} | {authored['rustBeatF1']} | {authored['mixxxBeatF1']} | {authored['rustTempoIntervals']['meanAbsoluteErrorBpm']} | {authored['mixxxTempoIntervals']['meanAbsoluteErrorBpm']} |")
-    lines += ["", f"Versioned accuracy baseline: **{report['baselineComparison']['status']}**. Model agreement is not an accuracy gate.", "",
+    drift = report["baselineComparison"].get("provenanceDrift")
+    lines += ["", f"Versioned accuracy baseline: **{report['baselineComparison']['status']}**. Model agreement is not an accuracy gate."]
+    if drift:
+        lines.append(f"Build provenance changed since the baseline (recorded, not gated): {', '.join(drift)}.")
+    lines += ["",
               "| Case | Profile | Rust BPM | Mixxx BPM | Beat F1 vs Mixxx | Rust key | Mixxx key |", "| --- | --- | ---: | ---: | ---: | --- | --- |"]
     for row in report["comparisons"]:
         beat = row["metrics"]["beatF1Mixxx"]
@@ -264,6 +290,8 @@ def main() -> int:
     parser.add_argument("--fixture", action="append", default=[])
     parser.add_argument("--no-authored", action="store_true", help="focused diagnosis only; report marks incomplete coverage")
     parser.add_argument("--check-manifest", action="store_true")
+    parser.add_argument("--check-baseline", action="store_true",
+                        help="capture-free check that a full run is comparable with the committed baseline")
     parser.add_argument("--establish-baseline", type=pathlib.Path,
                         help="deliberately write a reviewed independent-oracle baseline from a complete run")
     parser.add_argument("--capture-job", type=pathlib.Path, help=argparse.SUPPRESS)
@@ -276,16 +304,15 @@ def main() -> int:
     if args.check_manifest:
         print(json.dumps(dict(corpusCases=len(corpus.fixtures), authoredCases=len(config["authoredCases"]), profiles=config["profiles"], repetitions=config["repetitions"]), indent=2))
         return 0
+    if args.check_baseline:
+        print(json.dumps(check_baseline(config, corpus), indent=2))
+        return 0
     source = source_identity()
     if not args.establish_baseline and not args.fixture and not args.no_authored and not BASELINE.exists():
         raise RuntimeError("review and establish the missing versioned accuracy baseline")
     report_path = args.report.resolve()
     output = report_path.parent
     output.mkdir(parents=True, exist_ok=True)
-    # Inputs stay in the repository's ignored target cache so they can be mounted
-    # read-only at one stable path in the isolated reference runtime.
-    generated = ROOT / "target/dj-goldens/mixxx-authored"
-    generated.mkdir(parents=True, exist_ok=True)
     cases = []
     for fixture in goldens.select_fixtures(corpus, args.fixture):
         path = goldens.download_fixture(corpus, fixture)
@@ -296,11 +323,10 @@ def main() -> int:
                           referenceBpmSource=fixture.reference_bpm_source,
                           referenceKey=fixture.reference_key, referenceKeySource=fixture.reference_key_source))
     if not args.no_authored:
-        for spec in config["authoredCases"]:
-            case = generate_case(spec, generated)
-            case["sha256"] = goldens.sha256(pathlib.Path(case["path"]))
-            case["license"] = "repository-authored"
-            cases.append(case)
+        cases.extend(authored_cases(config))
+    if not args.establish_baseline and not args.fixture and not args.no_authored:
+        # Fail before the costly Mixxx and Rust captures, not after them.
+        check_comparable(load_baseline(BASELINE), {case["name"]: case["sha256"] for case in cases}, config)
     captured = capture_references(cases, config, args.image, output)
     indexed = {(item["case"], item["profile"], item["repetition"]): item["analysis"] for item in captured["captures"]}
     expected_count = len(cases) * len(config["profiles"]) * config["repetitions"]

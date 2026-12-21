@@ -25,7 +25,7 @@ DESTINATION_NATIVE_CARGO = {
 EXPECTED_EXTERNAL = {
     "audio-contracts": ("moenarch-audio-contracts", "0.2"),
     "data-inversion-core": ("moenarch-data-inversion-core", "0.2"),
-    "jobs-core": ("moenarch-jobs-core", "0.1"),
+    "jobs-core": ("moenarch-jobs-core", "0.2"),
     "math-signal-core": ("moenarch-math-signal-core", "0.2"),
     "media-core": ("moenarch-media-core", "0.2"),
     "model-runtime": ("moenarch-model-runtime", "0.2"),

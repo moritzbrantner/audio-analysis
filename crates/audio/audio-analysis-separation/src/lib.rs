@@ -1176,6 +1176,7 @@ mod tests {
                 | jobs_core::JobStatus::Running
                 | jobs_core::JobStatus::Cancelling
                 | jobs_core::JobStatus::Succeeded
+                | jobs_core::JobStatus::Cancelled
         ));
         let _ = handle.join_result();
     }

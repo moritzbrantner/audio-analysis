@@ -67,6 +67,7 @@ jobs:
         run: |
           python3 -m unittest discover -s tests/dj -p 'test_*.py'
           python3 scripts/evaluate-dj-mixxx.py --check-manifest
+          python3 scripts/evaluate-dj-mixxx.py --check-baseline
       - name: Build pinned Mixxx evaluation runtime
         run: docker build --tag audio-analysis-mixxx:2.5.4 scripts/mixxx
       - name: Capture and compare whole-track analysis

@@ -442,7 +442,7 @@ fn mean_descriptor(
     start_seconds: f64,
     end_seconds: f64,
 ) -> Option<DescriptorMean> {
-    if end_seconds <= start_seconds {
+    if !start_seconds.is_finite() || !end_seconds.is_finite() || end_seconds <= start_seconds {
         return None;
     }
     let mut count = 0_usize;
@@ -451,9 +451,11 @@ fn mean_descriptor(
     let mut mid = 0.0_f32;
     let mut high = 0.0_f32;
     let mut chroma = [0.0_f32; 12];
-    for descriptor in descriptors.iter().filter(|descriptor| {
-        descriptor.timestamp_seconds >= start_seconds && descriptor.timestamp_seconds < end_seconds
-    }) {
+    // Onset extraction emits descriptors in frame order. Locate each half-open
+    // window without rescanning the entire track for every downbeat.
+    let first = descriptors.partition_point(|d| d.timestamp_seconds < start_seconds);
+    let end = descriptors.partition_point(|d| d.timestamp_seconds < end_seconds);
+    for descriptor in &descriptors[first..end] {
         count += 1;
         onset += descriptor.onset_novelty;
         low += descriptor.low_energy;
@@ -705,6 +707,22 @@ fn nonnegative_f64(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn descriptor_windows_include_only_the_left_boundary() {
+        let frames = [0.0, 0.5, 0.5, 1.0].map(|time| StructuralDescriptor {
+            timestamp_seconds: time,
+            onset_novelty: time as f32,
+            low_energy: 0.0,
+            mid_energy: 0.0,
+            high_energy: 0.0,
+            chroma: [0.0; 12],
+        });
+        assert_eq!(mean_descriptor(&frames, 0.0, 0.5).unwrap().onset, 0.0);
+        assert_eq!(mean_descriptor(&frames, 0.5, 1.0).unwrap().onset, 0.5);
+        assert!(mean_descriptor(&frames, 0.6, 1.0).is_none());
+        assert!(mean_descriptor(&frames, 1.0, 0.5).is_none());
+    }
 
     #[test]
     fn moderate_spectral_change_creates_a_downbeat_aligned_section() {

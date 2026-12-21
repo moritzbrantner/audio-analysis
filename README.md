@@ -69,6 +69,20 @@ The entirely offline idempotence/regression gate is:
 bun test scripts/prepare-pyannote-community-bundle.test.ts
 ```
 
+## Audio pipeline work contracts
+
+`audio-analysis-io::decode_audio_to_clip` materializes the decoded samples across
+all channels. The [spectral visitor](crates/audio/audio-analysis-core/README.md#spectral-work-and-storage)
+bounds temporary spectrum storage for feature extraction and
+[whole-track rhythm analysis](crates/audio/audio-analysis-rhythm/README.md#whole-track-processing-costs).
+The track API still needs the entire recording.
+
+Speech activity follows a separate path. In `audio-analysis-transcription`,
+Silero's live and finite detectors share the window feed and segmenter.
+Count model windows, finalized intervals and retained output separately.
+The finite Pyannote path materializes model frames before segmentation.
+Neither a low-energy FFT frame nor a missing model proves silence.
+
 ## DJ acceptance evidence
 
 The DJ acceptance corpus is declared in `tests/fixtures/dj/real-music-corpus.v1.json`. The repository-level pinned `librosa/data` source remains the default for existing fixtures; external fixtures may override the audio `sourceUrl`, but must also declare a human-auditable, revision-pinned `provenanceUrl` plus the source-published byte length and SHA-1. Every downloaded file is accepted only when its SHA-256 and, for external fixtures, those independent source metadata pins all match the manifest.
@@ -139,7 +153,7 @@ python3 scripts/evaluate-dj-mixxx.py --check-manifest
 
 The **DJ Mixxx Benchmark** workflow can be dispatched manually or enabled for a PR with the `dj-mixxx-benchmark` label. It prepares the exact source graph and uploads the report and repeated reference captures. A successful run proves capture integrity and repeat consistency; it does not mean every output is accurate. Mixxx agreement is not real beat/key ground truth, and this benchmark makes no Mixxx-parity, structure, waveform, downbeat, confidence-calibration, or speed claim. The adapter's wire-format reference is [Mixxx 2.5.4's beat schema](https://github.com/mixxxdj/mixxx/blob/073e5ff876b6d1ed2cb6843f618cafaa6597daed/src/proto/beats.proto); the two tempo assumptions are described in the [Mixxx manual](https://manual.mixxx.org/2.5/en/chapters/preferences/beat_detection).
 
-The committed `mixxx-baseline.v1.json` keeps measured known matches and failures. Full runs gate regressions only against independently authored beats/key/tempo and the creator-described numeric tempo references. Beat F1 may fall by at most the larger of 0.02 absolute or 3% relative before failing; beat-interval tempo error uses 1 BPM absolute or 5% relative. Losing an established tempo/key match also fails. Equivalent inputs, oracles, harness, compiler, build profile, and dependency lock are required. Mixxx runtime changes are recorded separately and its agreement scores never become ground truth. A deliberate `--establish-baseline tests/fixtures/dj/mixxx-baseline.v1.json` update requires a complete, repeat-consistent run and should be reviewed with the resulting metric changes. Focused probes do not apply a whole-corpus accuracy gate. For drifting PCM, the authored scalar BPM convention is the median of instantaneous tempi; different whole-track summary conventions should be assessed alongside the actual beat grid and interval error.
+The committed `mixxx-baseline.v1.json` keeps measured known matches and failures. Full runs gate regressions only against independently authored beats/key/tempo and the creator-described numeric tempo references. Beat F1 may fall by at most the larger of 0.02 absolute or 3% relative before failing; beat-interval tempo error uses 1 BPM absolute or 5% relative. Losing an established tempo/key match also fails. Equivalent inputs, oracles, and scoring tolerances are required; `--check-baseline` verifies this without any capture and runs before the Mixxx image build. Harness, compiler, Foundation revision, and dependency-lock changes are recorded as provenance drift in the report, not as a comparison failure, because code and dependency changes are what the regression gate measures. Mixxx runtime changes are recorded separately and its agreement scores never become ground truth. A deliberate `--establish-baseline tests/fixtures/dj/mixxx-baseline.v1.json` update requires a complete, repeat-consistent run and should be reviewed with the resulting metric changes. Focused probes do not apply a whole-corpus accuracy gate. For drifting PCM, the authored scalar BPM convention is the median of instantaneous tempi; different whole-track summary conventions should be assessed alongside the actual beat grid and interval error.
 
 Independent creator tempo references use numeric `referenceBpm` and sourced `referenceBpmSource` fields. The report compares Rust and both reference analyzers with that tempo, allowing explicit half/double-time equivalence. `assertTempo` gates an independent tempo reference when present; otherwise it gates analyzer comparisons. Solarity's creator-declared 124 BPM is asserted after the shared pulse-family fix. The added trumpet loop's creator-described 90 BPM remains a non-gating diagnostic reference; its declared blues/Dorian tonality is not guessed into a major/minor key oracle.
 

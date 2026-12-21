@@ -29,6 +29,6 @@
   },
   "devDependencies": {
     "onnxruntime-web": "1.31.1",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   }
 }

@@ -62,6 +62,10 @@
     "authored-accelerating-100-163": "0df5be5b0c2cacc15b8eddeca20daa29ed2e84323c280e8fa5e7a107d6be4ef1",
     "authored-g-major-128": "b23c4d5d2c7ce8e03f939249cf17ed01a4b21cb1a420cacbce6ca62788fe3d39"
   },
+  "measurementConfig": {
+    "beatToleranceSeconds": 0.07,
+    "tempoToleranceRelative": 0.035
+  },
   "noiseThresholds": {
     "beatF1Absolute": 0.02,
     "beatF1Relative": 0.03,

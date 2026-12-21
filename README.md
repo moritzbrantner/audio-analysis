@@ -69,6 +69,20 @@ The entirely offline idempotence/regression gate is:
 bun test scripts/prepare-pyannote-community-bundle.test.ts
 ```
 
+## Audio pipeline work contracts
+
+`audio-analysis-io::decode_audio_to_clip` materializes the decoded samples across
+all channels. The [spectral visitor](crates/audio/audio-analysis-core/README.md#spectral-work-and-storage)
+bounds temporary spectrum storage for feature extraction and
+[whole-track rhythm analysis](crates/audio/audio-analysis-rhythm/README.md#whole-track-processing-costs).
+The track API still needs the entire recording.
+
+Speech activity follows a separate path. In `audio-analysis-transcription`,
+Silero's live and finite detectors share the window feed and segmenter.
+Count model windows, finalized intervals and retained output separately.
+The finite Pyannote path materializes model frames before segmentation.
+Neither a low-energy FFT frame nor a missing model proves silence.
+
 ## DJ acceptance evidence
 
 The DJ acceptance corpus is declared in `tests/fixtures/dj/real-music-corpus.v1.json`. The repository-level pinned `librosa/data` source remains the default for existing fixtures; external fixtures may override the audio `sourceUrl`, but must also declare a human-auditable, revision-pinned `provenanceUrl` plus the source-published byte length and SHA-1. Every downloaded file is accepted only when its SHA-256 and, for external fixtures, those independent source metadata pins all match the manifest.

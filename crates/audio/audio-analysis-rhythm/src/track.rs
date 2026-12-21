@@ -6,7 +6,7 @@
 //! tempo seeds a locally varying tempo trajectory which then drives beat tracking,
 //! so recorded/live material is not forced onto one global period.
 
-use audio_analysis_core::spectral::{complex_spectral_difference, spectrogram, StftConfig};
+use audio_analysis_core::spectral::{complex_spectral_difference, visit_spectrogram, StftConfig};
 use audio_contracts::{DetectError, Result};
 
 /// Configuration for whole-track rhythm analysis.
@@ -441,31 +441,30 @@ fn spectral_onset_features(
     config: TrackRhythmConfig,
 ) -> Result<OnsetFeatures> {
     let stft = StftConfig::new(config.fft_size, config.hop_size)?.pad_final_frame(true);
-    let frames = spectrogram(samples, sample_rate, &stft)?;
-    if frames.is_empty() {
-        return Ok(OnsetFeatures {
-            novelty: Vec::new(),
-            low_novelty: Vec::new(),
-            low_energy: Vec::new(),
-            timestamps: Vec::new(),
-            structural_descriptors: Vec::new(),
-        });
-    }
+    let frame_count = stft.frame_starts(samples.len())?.len();
+    let mut flux_novelty = Vec::with_capacity(frame_count);
+    let mut low_energy = Vec::with_capacity(frame_count);
+    let mut mid_energy = Vec::with_capacity(frame_count);
+    let mut high_energy = Vec::with_capacity(frame_count);
+    let mut chroma = Vec::with_capacity(frame_count);
+    let mut timestamps = Vec::with_capacity(frame_count);
+    let mut previous_log = vec![0.0_f32; config.fft_size / 2 + 1];
 
-    let mut flux_novelty = Vec::with_capacity(frames.len());
-    let mut low_energy = Vec::with_capacity(frames.len());
-    let mut mid_energy = Vec::with_capacity(frames.len());
-    let mut high_energy = Vec::with_capacity(frames.len());
-    let mut chroma = Vec::with_capacity(frames.len());
-    let mut timestamps = Vec::with_capacity(frames.len());
-    flux_novelty.push(0.0);
-
-    for frame in &frames {
+    visit_spectrogram(samples, sample_rate, &stft, |frame| {
+        let mut flux = 0.0_f32;
         let mut low = 0.0_f32;
         let mut mid = 0.0_f32;
         let mut high = 0.0_f32;
         let mut frame_chroma = [0.0_f32; 12];
         for bin in &frame.spectrum.bins {
+            if bin.index != 0 {
+                let current = (1.0 + 64.0 * bin.magnitude).ln();
+                if !flux_novelty.is_empty() {
+                    flux += (current - previous_log[bin.index]).max(0.0)
+                        * frequency_weight(bin.frequency_hz);
+                }
+                previous_log[bin.index] = current;
+            }
             if (30.0..=220.0).contains(&bin.frequency_hz) {
                 low += bin.power;
             } else if (220.0..=2_500.0).contains(&bin.frequency_hz) {
@@ -485,29 +484,12 @@ fn spectral_onset_features(
         high_energy.push(high.sqrt());
         chroma.push(frame_chroma);
         timestamps.push(frame.start_seconds + config.fft_size as f64 / (2.0 * sample_rate as f64));
-    }
-
-    for pair in frames.windows(2) {
-        let previous = &pair[0].spectrum;
-        let current = &pair[1].spectrum;
-        let flux = previous
-            .bins
-            .iter()
-            .zip(current.bins.iter())
-            .skip(1)
-            .map(|(left, right)| {
-                let previous_log = (1.0 + 64.0 * left.magnitude).ln();
-                let current_log = (1.0 + 64.0 * right.magnitude).ln();
-                (current_log - previous_log).max(0.0) * frequency_weight(right.frequency_hz)
-            })
-            .sum::<f32>();
         flux_novelty.push(flux);
-    }
+    })?;
 
     let mut complex_novelty =
         complex_spectral_difference(samples, sample_rate, config.fft_size, config.hop_size)?;
-    complex_novelty.resize(frames.len(), 0.0);
-    complex_novelty.truncate(frames.len());
+    complex_novelty.resize(timestamps.len(), 0.0);
 
     let mut low_rise = vec![0.0_f32; low_energy.len()];
     for index in 1..low_energy.len() {

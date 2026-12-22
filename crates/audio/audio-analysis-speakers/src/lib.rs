@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod assignment;
+mod closest_pair;
 mod diarizer;
 mod embedding;
 mod errors;

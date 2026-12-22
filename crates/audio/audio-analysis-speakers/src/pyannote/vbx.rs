@@ -6,6 +6,7 @@ use audio_contracts::{DetectError, Result};
 use serde::Deserialize;
 
 use super::plda::Plda;
+use crate::closest_pair::ClosestPairs;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -230,51 +231,33 @@ pub(super) fn cluster(
 }
 
 fn centroid_linkage(values: &[Vec<f64>], threshold: f64) -> Result<Vec<usize>> {
-    #[derive(Clone)]
-    struct Cluster {
-        members: Vec<usize>,
-        centroid: Vec<f64>,
+    if values.windows(2).any(|pair| pair[0].len() != pair[1].len()) {
+        return Err(model_error("embedding dimensions differ"));
     }
-    let mut clusters = values
-        .iter()
-        .enumerate()
-        .map(|(index, value)| Cluster {
-            members: vec![index],
-            centroid: value.clone(),
-        })
+    let distance = |left: &[f64], right: &[f64]| euclidean(left, right).unwrap_or(f64::INFINITY);
+    let mut members = (0..values.len())
+        .map(|index| vec![index])
         .collect::<Vec<_>>();
-    loop {
-        let mut best: Option<(f64, usize, usize)> = None;
-        for left in 0..clusters.len() {
-            for right in (left + 1)..clusters.len() {
-                let distance = euclidean(&clusters[left].centroid, &clusters[right].centroid)?;
-                if distance <= threshold
-                    && best.is_none_or(|current| {
-                        distance < current.0
-                            || (distance == current.0 && (left, right) < (current.1, current.2))
-                    })
-                {
-                    best = Some((distance, left, right));
-                }
-            }
-        }
-        let Some((_, left, right)) = best else {
-            break;
-        };
-        let removed = clusters.remove(right);
-        clusters[left].members.extend(removed.members);
-        clusters[left].members.sort_unstable();
-        clusters[left].centroid = mean(
-            clusters[left]
-                .members
-                .iter()
-                .map(|index| values[*index].as_slice()),
-        )?;
+    let mut centroids = values.to_vec();
+    let mut pairs = ClosestPairs::new(values.len(), |left, right| {
+        distance(&values[left], &values[right])
+    });
+    while let Some((_, left, right)) = pairs
+        .closest()
+        .filter(|(distance, _, _)| *distance <= threshold)
+    {
+        let removed = std::mem::take(&mut members[right]);
+        members[left].extend(removed);
+        members[left].sort_unstable();
+        centroids[left] = mean(members[left].iter().map(|index| values[*index].as_slice()))?;
+        pairs.merge(left, right, |_, other| {
+            distance(&centroids[left], &centroids[other])
+        });
     }
-    clusters.sort_by_key(|cluster| cluster.members[0]);
+    // A merge keeps the lower index, so live clusters are ordered by first member.
     let mut labels = vec![0; values.len()];
-    for (label, cluster) in clusters.iter().enumerate() {
-        for &member in &cluster.members {
+    for (label, cluster) in pairs.live().enumerate() {
+        for &member in &members[cluster] {
             labels[member] = label;
         }
     }

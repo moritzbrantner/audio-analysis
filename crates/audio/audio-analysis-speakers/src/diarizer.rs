@@ -2,6 +2,7 @@
 
 use audio_contracts::{DetectError, Result};
 
+use crate::closest_pair::ClosestPairs;
 use crate::{
     SpeakerAudio, SpeakerEmbedding, SpeakerEmbeddingExtractor, SpeakerId,
     SpeakerIdentificationOptions, SpeakerLibrary, SpeechSpan, VadOptions, VoiceActivityDetector,
@@ -381,35 +382,26 @@ fn cluster_unknown_windows(
         }
     }
 
-    // Agglomerate; `linkage` holds the average similarity between live clusters.
+    // Agglomerate; `linkage` holds the negated average similarity between live clusters.
     let min_clusters = options.min_speakers.unwrap_or(1).min(count);
     let max_clusters = options.max_speakers.unwrap_or(count);
-    let mut linkage = similarity.clone();
+    let mut linkage = ClosestPairs::new(count, |left, right| -similarity[left][right]);
     let mut members = (0..count).map(|index| vec![index]).collect::<Vec<_>>();
     let mut live = count;
     while live > min_clusters {
-        let mut best: Option<(f32, usize, usize)> = None;
-        for left in (0..count).filter(|index| !members[*index].is_empty()) {
-            for right in ((left + 1)..count).filter(|index| !members[*index].is_empty()) {
-                if best.is_none_or(|(score, _, _)| linkage[left][right] > score) {
-                    best = Some((linkage[left][right], left, right));
-                }
-            }
-        }
-        let Some((score, left, right)) = best else {
+        let Some((distance, left, right)) = linkage.closest() else {
             break;
         };
-        if score < options.threshold && live <= max_clusters {
+        if -distance < options.threshold && live <= max_clusters {
             break;
         }
         let left_size = members[left].len() as f32;
         let right_size = members[right].len() as f32;
-        for other in (0..count).filter(|index| !members[*index].is_empty()) {
-            let merged = (linkage[left][other] * left_size + linkage[right][other] * right_size)
-                / (left_size + right_size);
-            linkage[left][other] = merged;
-            linkage[other][left] = merged;
-        }
+        linkage.merge(left, right, |linkage, other| {
+            (linkage.distance(left, other) * left_size
+                + linkage.distance(right, other) * right_size)
+                / (left_size + right_size)
+        });
         let moved = std::mem::take(&mut members[right]);
         members[left].extend(moved);
         live -= 1;

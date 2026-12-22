@@ -550,14 +550,17 @@ impl StreamingFrameBuffer {
         }
 
         let buffered_end_sample = self.buffered_start_sample + self.buffer.len() as u64;
-        if frame_start_sample > buffered_end_sample {
+        let contiguous = frame_start_sample.abs_diff(buffered_end_sample)
+            <= timestamp_tolerance_samples(frame.timestamp, frame.sample_rate);
+        if !contiguous {
+            if frame_start_sample < buffered_end_sample {
+                return Err(DetectError::InvalidArgument(
+                    "streaming audio frames must not overlap".to_string(),
+                ));
+            }
             self.buffer.clear();
             self.buffered_start_sample = frame_start_sample;
             self.next_window_start_sample = Some(frame_start_sample);
-        } else if frame_start_sample < buffered_end_sample {
-            return Err(DetectError::InvalidArgument(
-                "streaming audio frames must not overlap".to_string(),
-            ));
         }
 
         self.buffer.extend(interleaved_to_mono(
@@ -716,7 +719,12 @@ pub fn rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
     }
-    (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
+    // A running f32 sum stops registering samples after a few minutes of audio.
+    let square_sum = samples
+        .iter()
+        .map(|&sample| f64::from(sample) * f64::from(sample))
+        .sum::<f64>();
+    (square_sum / samples.len() as f64).sqrt() as f32
 }
 
 /// Returns peak.
@@ -732,7 +740,11 @@ pub fn mean_absolute(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
     }
-    samples.iter().map(|sample| sample.abs()).sum::<f32>() / samples.len() as f32
+    let sum = samples
+        .iter()
+        .map(|sample| f64::from(sample.abs()))
+        .sum::<f64>();
+    (sum / samples.len() as f64) as f32
 }
 
 /// Returns zero crossing rate for adjacent sample pairs.
@@ -850,6 +862,17 @@ pub fn timestamp_to_sample(timestamp: Timestamp, sample_rate: u32) -> Result<u64
         });
     }
     seconds_to_samples(timestamp.seconds(), sample_rate)
+}
+
+/// Samples a timestamp can be off by because its timebase tick (such as one
+/// millisecond) is longer than one sample. Zero for sample-accurate timebases.
+fn timestamp_tolerance_samples(timestamp: Timestamp, sample_rate: u32) -> u64 {
+    let tick = Timestamp::new(1, timestamp.timebase).seconds() * f64::from(sample_rate);
+    if tick > 1.0 {
+        tick.ceil() as u64
+    } else {
+        0
+    }
 }
 
 /// Returns sample to timestamp.
@@ -1293,6 +1316,42 @@ mod tests {
         assert_eq!(seconds_to_samples(0.5, 16_000).unwrap(), 8_000);
         assert_eq!(samples_to_seconds(8_000, 16_000).unwrap(), 0.5);
         assert!(seconds_to_samples(-1.0, 16_000).is_err());
+    }
+
+    #[test]
+    fn levels_stay_accurate_for_long_audio() {
+        // Six minutes at 48 kHz.
+        let samples = vec![0.1; 6 * 60 * 48_000];
+        assert_approx_eq(rms(&samples), 0.1, 1.0e-6);
+        assert_approx_eq(mean_absolute(&samples), 0.1, 1.0e-6);
+    }
+
+    #[test]
+    fn streaming_buffer_joins_contiguous_frames_with_millisecond_timestamps() {
+        let mut buffer =
+            StreamingFrameBuffer::new(StreamingFrameConfig::new(1_024, 1_024).unwrap()).unwrap();
+        let samples = (0..102_400).map(|index| index as f32).collect::<Vec<_>>();
+        let mut windows = Vec::new();
+        for (index, chunk) in samples.chunks(1_024).enumerate() {
+            let milliseconds = (index * 1_024 * 1_000) as f64 / 44_100.0;
+            let timestamp = Timestamp::new(milliseconds.round() as i64, Timebase::new(1, 1_000));
+            let data = AudioBuffer::F32(chunk.to_vec());
+            let frame = AudioFrame::new(timestamp, 44_100, 1, &data).unwrap();
+            windows.extend(buffer.push_frame(&frame).unwrap());
+        }
+        let received = windows
+            .iter()
+            .flat_map(|window| window.samples.iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(received, samples);
+
+        // A real gap still restarts the stream.
+        let data = AudioBuffer::F32(vec![0.0; 1_024]);
+        let late = Timestamp::new(5_000, Timebase::new(1, 1_000));
+        let windows = buffer
+            .push_frame(&AudioFrame::new(late, 44_100, 1, &data).unwrap())
+            .unwrap();
+        assert_eq!(windows[0].start_sample, 220_500);
     }
 
     #[test]

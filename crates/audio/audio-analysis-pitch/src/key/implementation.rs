@@ -6,7 +6,7 @@
 //! resolution representation to stable pitch classes, and correlates the result
 //! against established major/minor key profiles.
 
-use audio_analysis_core::spectral::{spectrogram, SpectrumBin, StftConfig};
+use audio_analysis_core::spectral::{visit_spectrogram, SpectrumBin, StftConfig};
 use audio_contracts::{DetectError, Result};
 
 use crate::{ChromaVector, NoteName};
@@ -398,11 +398,15 @@ fn collect_peak_frames(
             DetectError::InvalidArgument("harmonic key hop pyramid is too large".to_string())
         })?;
     let stft = StftConfig::new(fft_size, hop_size)?.pad_final_frame(true);
-    let frames = spectrogram(samples, sample_rate, &stft)?;
-    Ok(frames
-        .iter()
-        .map(|frame| frame_peaks(&frame.spectrum.bins, config.peak_threshold, band))
-        .collect())
+    let mut peaks = Vec::with_capacity(stft.frame_starts(samples.len())?.len());
+    visit_spectrogram(samples, sample_rate, &stft, |frame| {
+        peaks.push(frame_peaks(
+            &frame.spectrum.bins,
+            config.peak_threshold,
+            band,
+        ));
+    })?;
+    Ok(peaks)
 }
 
 fn frame_peaks(

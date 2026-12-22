@@ -147,27 +147,28 @@ pub struct FourierTransform {
 
 struct SpectralScratch {
     fft: Arc<dyn Fft<f32>>,
+    window: Vec<f32>,
     buffer: Vec<Complex<f32>>,
     workspace: Vec<Complex<f32>>,
 }
 
 impl SpectralScratch {
-    fn new(fft_size: usize) -> Self {
+    fn new(fft_size: usize, window: WindowFunction) -> Self {
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(fft_size);
         let workspace = vec![Complex::new(0.0, 0.0); fft.get_inplace_scratch_len()];
         Self {
             fft,
+            window: window.weights(fft_size),
             buffer: vec![Complex::new(0.0, 0.0); fft_size],
             workspace,
         }
     }
 
-    fn load_windowed(&mut self, samples: &[f32], window: WindowFunction) {
-        let len = self.buffer.len();
-        for (index, value) in self.buffer.iter_mut().enumerate() {
-            let sample = samples.get(index).copied().unwrap_or(0.0);
-            *value = Complex::new(sample * window.coefficient(index, len), 0.0);
+    fn load_windowed(&mut self, samples: &[f32]) {
+        let padded = samples.iter().copied().chain(std::iter::repeat(0.0));
+        for ((value, weight), sample) in self.buffer.iter_mut().zip(&self.window).zip(padded) {
+            *value = Complex::new(sample * weight, 0.0);
         }
     }
 
@@ -195,7 +196,7 @@ impl FourierTransform {
 
     /// Returns analyze samples.
     pub fn analyze_samples(&self, samples: &[f32], sample_rate: u32) -> Result<Spectrum> {
-        let mut scratch = SpectralScratch::new(self.fft_size);
+        let mut scratch = SpectralScratch::new(self.fft_size, self.window);
         self.analyze_samples_with_scratch(samples, sample_rate, &mut scratch, Vec::new())
     }
 
@@ -213,7 +214,7 @@ impl FourierTransform {
             });
         }
 
-        scratch.load_windowed(samples, self.window);
+        scratch.load_windowed(samples);
         scratch.process();
 
         let scale = 1.0 / self.fft_size as f32;
@@ -391,7 +392,7 @@ fn scan_spectrogram(
     if starts.len() == 0 {
         return Ok(work);
     }
-    let mut scratch = SpectralScratch::new(config.fft_size);
+    let mut scratch = SpectralScratch::new(config.fft_size, config.window);
     let mut bins = Vec::new();
     for start_sample in starts {
         let capacity = bins.capacity();
@@ -488,8 +489,17 @@ pub fn spectral_feature_frames(
     options.validate()?;
     let config = StftConfig::new(options.fft_size, options.hop_size)?;
     let mut frames = Vec::with_capacity(config.frame_starts(samples.len())?.len());
+    let band_count = options.mel_band_count.unwrap_or(0);
+    let band_indices = options
+        .mel_band_count
+        .map(|count| mel_band_indices(options, count))
+        .unwrap_or_default();
     visit_spectrogram(samples, options.sample_rate, &config, |frame| {
         let features = frame.spectrum.features();
+        let mut mel_bands = vec![0.0; band_count];
+        for (band, bin) in band_indices.iter().zip(&frame.spectrum.bins[1..]) {
+            mel_bands[*band] += bin.power;
+        }
         frames.push(SpectralFeatureFrame {
             start_seconds: frame.start_seconds as f32,
             centroid_hz: features.centroid_hz,
@@ -497,30 +507,22 @@ pub fn spectral_feature_frames(
             rolloff_hz: features.rolloff_hz,
             flatness: features.flatness,
             energy: frame.spectrum.bins.iter().map(|bin| bin.power).sum(),
-            mel_bands: options
-                .mel_band_count
-                .map(|count| mel_style_bands(&frame.spectrum, count))
-                .unwrap_or_default(),
+            mel_bands,
         });
     })?;
     Ok(frames)
 }
 
-fn mel_style_bands(spectrum: &Spectrum, band_count: usize) -> Vec<f32> {
-    if band_count == 0 {
-        return Vec::new();
-    }
-    let mut bands = vec![0.0_f32; band_count];
-    let max_hz = spectrum.sample_rate as f32 / 2.0;
-    if max_hz <= 0.0 {
-        return bands;
-    }
-    for bin in spectrum.bins.iter().skip(1) {
-        let normalized = (hz_to_mel(bin.frequency_hz) / hz_to_mel(max_hz)).clamp(0.0, 1.0);
-        let index = ((normalized * band_count as f32).floor() as usize).min(band_count - 1);
-        bands[index] += bin.power;
-    }
-    bands
+/// Band index of every bin after DC, in bin order.
+fn mel_band_indices(options: SpectralFeatureOptions, band_count: usize) -> Vec<usize> {
+    let bin_hz = options.sample_rate as f32 / options.fft_size as f32;
+    let max_mel = hz_to_mel(options.sample_rate as f32 / 2.0);
+    (1..=options.fft_size / 2)
+        .map(|bin| {
+            let normalized = (hz_to_mel(bin as f32 * bin_hz) / max_mel).clamp(0.0, 1.0);
+            ((normalized * band_count as f32).floor() as usize).min(band_count - 1)
+        })
+        .collect()
 }
 
 fn hz_to_mel(hz: f32) -> f32 {
@@ -592,12 +594,12 @@ pub fn complex_spectral_difference(
     let mut previous_phase = vec![0.0_f32; half_bins];
     let mut previous_previous_phase = vec![0.0_f32; half_bins];
     let mut novelty = Vec::new();
-    let mut scratch = SpectralScratch::new(fft_size);
+    let mut scratch = SpectralScratch::new(fft_size, WindowFunction::Hann);
     let mut start = 0_usize;
     let mut frame_index = 0_usize;
 
     while start < samples.len() {
-        scratch.load_windowed(&samples[start..], WindowFunction::Hann);
+        scratch.load_windowed(&samples[start..]);
         scratch.process();
 
         let mut frame_difference = 0.0_f32;

@@ -271,3 +271,76 @@ fn explicit_zero_audio_ordinal_rejects_video_only_input_with_typed_inventory() {
     assert_eq!(available_streams.streams.len(), 1);
     assert_eq!(available_streams.streams[0].media_type, MediaType::Video);
 }
+
+fn open_tone_with(
+    dir: &tempfile::TempDir,
+    options: AudioInputOptions,
+) -> Option<audio_analysis_io::FfmpegAudioSource> {
+    if !(is_ffmpeg_available() && is_ffprobe_available()) {
+        eprintln!("skipping FFmpeg process test; ffmpeg/ffprobe is unavailable");
+        return None;
+    }
+    let path = dir.path().join("tone.wav");
+    write_pcm16_wav(&path, 8_000, 1, &sine(440.0, 8_000, 60.0)).unwrap();
+    Some(open_audio_input(AudioInput::File(path), options).unwrap())
+}
+
+#[test]
+fn damaged_audio_does_not_block_decoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(tone) = open_tone_with(&dir, AudioInputOptions::recorded()) else {
+        return;
+    };
+    drop(tone);
+    let path = dir.path().join("tone.flac");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-stream_loop", "1", "-i"])
+        .arg(dir.path().join("tone.wav"))
+        .args(["-frame_size", "256"])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    // FFmpeg reports every damaged packet, far more text than a pipe buffer holds.
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes
+        .iter_mut()
+        .skip(4_000)
+        .step_by(29)
+        .for_each(|byte| *byte ^= 0x5a);
+    std::fs::write(&path, bytes).unwrap();
+
+    let mut source =
+        open_audio_input(AudioInput::File(path), AudioInputOptions::recorded()).unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while let Ok(Some(_)) = source.next_audio_frame() {}
+        sender.send(()).unwrap();
+    });
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("decoding must finish");
+}
+
+#[test]
+fn failed_ffmpeg_decode_is_an_error_instead_of_an_empty_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = AudioInputOptions::recorded().extra_input_arg("-not_an_ffmpeg_option");
+    let Some(mut source) = open_tone_with(&dir, options) else {
+        return;
+    };
+    let error = source.next_audio_frame().unwrap_err().to_string();
+    assert!(error.contains("not_an_ffmpeg_option"), "{error}");
+}
+
+#[test]
+fn live_ffmpeg_source_reports_live_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(source) = open_tone_with(&dir, AudioInputOptions::recorded()) else {
+        return;
+    };
+    assert!(!source.is_live());
+    let path = dir.path().join("tone.wav").to_string_lossy().into_owned();
+    let source = open_audio_input(AudioInput::Live(path), AudioInputOptions::live()).unwrap();
+    assert!(source.is_live());
+}

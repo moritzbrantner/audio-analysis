@@ -2,13 +2,14 @@
 
 pub mod surface;
 pub mod transcription;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use audio_analysis_core::{
     interleaved_to_mono, peak, rms,
-    spectral::{FourierTransform, Spectrum},
+    spectral::{visit_spectrogram, FourierTransform, Spectrum, StftConfig},
     zero_pad_to, ChannelMix, FrameSpec, StreamingFrameBuffer, StreamingFrameConfig, WindowFunction,
 };
 use audio_contracts::{AnalysisEvent, AudioAnalyzer, AudioFrame, DetectError, Result, Timestamp};
@@ -513,22 +514,18 @@ impl AudioEmbeddingExtractor for SpectralAudioEmbedder {
             ));
         }
 
-        let transform = FourierTransform::with_window(self.config.fft_size, self.config.window)?;
-        let frame_spec = FrameSpec::new(self.config.fft_size, self.config.hop_size)?;
-        let frames = if samples.len() < self.config.fft_size {
-            vec![zero_pad_to(samples.to_vec(), self.config.fft_size)]
+        let fft_size = self.config.fft_size;
+        let stft = StftConfig::new(fft_size, self.config.hop_size)?.window(self.config.window);
+        let samples = if samples.len() < fft_size {
+            Cow::Owned(zero_pad_to(samples.to_vec(), fft_size))
         } else {
-            frame_spec
-                .frames(samples)
-                .map(|(_, frame)| frame.to_vec())
-                .collect::<Vec<_>>()
+            Cow::Borrowed(samples)
         };
-
         let mut accumulator = EmbeddingAccumulator::new(self.config.bands);
-        for frame in frames {
-            let spectrum = transform.analyze_samples(&frame, sample_rate)?;
-            accumulator.add_frame(&frame, sample_rate, &spectrum);
-        }
+        visit_spectrogram(&samples, sample_rate, &stft, |frame| {
+            let window = &samples[frame.start_sample..frame.start_sample + fft_size];
+            accumulator.add_frame(window, sample_rate, &frame.spectrum);
+        })?;
         AudioEmbedding::new(accumulator.finish())
     }
 }
@@ -1288,6 +1285,10 @@ impl<E: AudioEmbeddingExtractor> AudioAnalyzer for AudioRecognitionAnalyzer<E> {
         let windows = self.windows.push_frame(frame)?;
         let mut events = Vec::new();
         for window in windows {
+            // Silence has no spectral direction to embed or match.
+            if peak(&window.samples) <= f32::EPSILON {
+                continue;
+            }
             let embedding = self
                 .extractor
                 .embed_samples(&window.samples, window.sample_rate)?;
@@ -2073,6 +2074,30 @@ mod tests {
                 .get("source"),
             Some(&"synthetic".to_string())
         );
+    }
+
+    #[test]
+    fn analyzer_skips_silent_windows_and_recognizes_the_following_audio() {
+        let extractor = embedder();
+        let mut library = AudioReferenceLibrary::new();
+        library
+            .add_reference_samples("a4", "A4", &sine(440.0, 8_000, 0.5), 8_000, &extractor)
+            .unwrap();
+        let config = StreamingFrameConfig::new(512, 512).unwrap();
+        let mut analyzer =
+            AudioRecognitionAnalyzer::new("audio_identity", extractor, library, config).unwrap();
+        let samples = [vec![0.0; 1_024], sine(440.0, 8_000, 0.5)].concat();
+        let frame = OwnedAudioFrame::new(
+            Timestamp::new(0, Timebase::new(1, 8_000)),
+            8_000,
+            1,
+            AudioBuffer::F32(samples),
+        )
+        .unwrap();
+
+        let events = analyzer.process_frame(&frame.as_frame().unwrap()).unwrap();
+
+        assert_eq!(events[0].timestamp.unwrap().seconds(), 0.128);
     }
 
     #[test]

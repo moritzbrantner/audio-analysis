@@ -554,10 +554,11 @@ fn resample_duration(clip: &AudioClip, factor: f32) -> Result<Vec<f32>> {
     if input_frames == 0 {
         return Ok(Vec::new());
     }
-    let output_frames = ((input_frames as f32) / factor).round().max(1.0) as usize;
+    let factor = f64::from(factor);
+    let output_frames = (input_frames as f64 / factor).round().max(1.0) as usize;
     let mut output = Vec::with_capacity(output_frames * channels);
     for output_frame in 0..output_frames {
-        let source = output_frame as f32 * factor;
+        let source = output_frame as f64 * factor;
         for channel in 0..channels {
             output.push(interpolate_channel(
                 &clip.samples,
@@ -591,14 +592,14 @@ fn overlap_add_time_scale(clip: &AudioClip, scale: f32) -> Result<Vec<f32>> {
     if input_frames == 0 {
         return Ok(Vec::new());
     }
-    let output_frames = ((input_frames as f32) * scale).round().max(1.0) as usize;
+    let scale = f64::from(scale);
+    let output_frames = (input_frames as f64 * scale).round().max(1.0) as usize;
     let frame_size = (clip.sample_rate as usize / 20).clamp(64, 2048);
-    let analysis_hop = (frame_size / 4).max(1);
-    let synthesis_hop = ((analysis_hop as f32) * scale).round().max(1.0) as usize;
+    let synthesis_hop = frame_size / 4;
     if input_frames < frame_size {
         let mut output = Vec::with_capacity(output_frames * channels);
         for frame in 0..output_frames {
-            let source = frame as f32 / scale;
+            let source = frame as f64 / scale;
             for channel in 0..channels {
                 output.push(interpolate_channel(
                     &clip.samples,
@@ -611,12 +612,30 @@ fn overlap_add_time_scale(clip: &AudioClip, scale: f32) -> Result<Vec<f32>> {
         return Ok(output);
     }
 
-    let mut output = vec![0.0; (output_frames + frame_size) * channels];
-    let mut weights = vec![0.0; output_frames + frame_size];
+    let buffer_frames = output_frames.max(frame_size);
+    let mut output = vec![0.0; buffer_frames * channels];
+    let mut weights = vec![0.0; buffer_frames];
     let window = hann_window(frame_size);
-    let mut analysis = 0usize;
-    let mut synthesis = 0usize;
-    while analysis + frame_size <= input_frames {
+    // Step evenly over the output and look up each window's source from its
+    // absolute position: a rounded source hop would drift away from the
+    // requested duration on long clips. The last window pairs both ends.
+    let last_analysis = input_frames - frame_size;
+    let last_synthesis = buffer_frames - frame_size;
+    let windows = (0..last_synthesis)
+        .step_by(synthesis_hop)
+        .map(|synthesis| {
+            let analysis = (synthesis as f64 / scale).round() as usize;
+            (analysis.min(last_analysis), synthesis)
+        })
+        .chain([(
+            if last_synthesis == 0 {
+                0
+            } else {
+                last_analysis
+            },
+            last_synthesis,
+        )]);
+    for (analysis, synthesis) in windows {
         for (index, weight) in window.iter().copied().enumerate() {
             let out_frame = synthesis + index;
             weights[out_frame] += weight;
@@ -625,8 +644,6 @@ fn overlap_add_time_scale(clip: &AudioClip, scale: f32) -> Result<Vec<f32>> {
                     clip.samples[(analysis + index) * channels + channel] * weight;
             }
         }
-        analysis += analysis_hop;
-        synthesis += synthesis_hop;
     }
     for frame in 0..output_frames {
         let weight = weights[frame];
@@ -640,18 +657,18 @@ fn overlap_add_time_scale(clip: &AudioClip, scale: f32) -> Result<Vec<f32>> {
     Ok(output)
 }
 
-fn interpolate_channel(samples: &[f32], channels: usize, channel: usize, position: f32) -> f32 {
+fn interpolate_channel(samples: &[f32], channels: usize, channel: usize, position: f64) -> f32 {
     let frames = samples.len() / channels;
     if frames == 0 {
         return 0.0;
     }
-    let clamped = position.clamp(0.0, (frames - 1) as f32);
+    let clamped = position.clamp(0.0, (frames - 1) as f64);
     let left = clamped.floor() as usize;
     let right = clamped.ceil() as usize;
     if left == right {
         samples[left * channels + channel]
     } else {
-        let fraction = clamped - left as f32;
+        let fraction = (clamped - left as f64) as f32;
         let left_sample = samples[left * channels + channel];
         let right_sample = samples[right * channels + channel];
         left_sample * (1.0 - fraction) + right_sample * fraction
@@ -723,6 +740,80 @@ mod tests {
         let output = processor.process_clip(input.clone()).unwrap();
         assert_eq!(output.samples.len(), input.samples.len());
         assert!(output.samples.iter().all(|sample| sample.is_finite()));
+    }
+
+    fn speed(factor: f32, mode: SpeedMode, input: AudioClip) -> Vec<f32> {
+        OfflineAudioProcessor::new()
+            .speed(factor, mode)
+            .process_clip(input)
+            .unwrap()
+            .samples
+    }
+
+    /// Value of a ramp from 0 to 1 over the clip, so samples reveal their source position.
+    fn ramp(sample_rate: u32, frames: usize) -> AudioClip {
+        let samples = (0..frames)
+            .map(|index| (index as f64 / frames as f64) as f32)
+            .collect();
+        AudioClip::new(sample_rate, 1, samples).unwrap()
+    }
+
+    #[test]
+    fn preserve_pitch_speed_follows_the_requested_tempo_on_long_clips() {
+        // A window hop of 100 samples scaled by 1.004 or 1.006 rounds to 100 or 101.
+        let frames = 200_000;
+        for scale in [1.004_f64, 1.006, 0.5, 3.0, 10.0] {
+            let output = speed(
+                (1.0 / scale) as f32,
+                SpeedMode::PreservePitchOverlapAdd,
+                ramp(8_000, frames),
+            );
+            assert!(
+                output
+                    .len()
+                    .abs_diff((frames as f64 * scale).round() as usize)
+                    <= 1
+            );
+            // Skip the first and last sample: a Hann window is zero there.
+            for index in 1..output.len() - 1 {
+                let expected = index as f64 / output.len() as f64;
+                let error = (f64::from(output[index]) - expected).abs() * frames as f64;
+                assert!(error <= 400.0, "scale {scale}, frame {index}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn preserve_pitch_speed_handles_a_minute_of_16_khz_audio() {
+        let output = speed(
+            1.2,
+            SpeedMode::PreservePitchOverlapAdd,
+            ramp(16_000, 60 * 16_000),
+        );
+        assert_eq!(output.len(), 50 * 16_000);
+    }
+
+    #[test]
+    fn preserve_pitch_speed_of_one_keeps_every_sample() {
+        let input = ramp(8_000, 1_234);
+        let output = speed(1.0, SpeedMode::PreservePitchOverlapAdd, input.clone());
+        for index in 1..input.samples.len() - 1 {
+            assert!((output[index] - input.samples[index]).abs() < 1.0e-6);
+        }
+    }
+
+    #[test]
+    fn resampled_speed_keeps_fractional_positions_on_long_clips() {
+        // Past 2^22 frames f32 positions have half-sample steps.
+        let frames = 6_000_000;
+        let samples = (0..frames).map(|index| (index % 2) as f32).collect();
+        let input = AudioClip::new(48_000, 1, samples).unwrap();
+        let output = speed(1.25, SpeedMode::ResampleChangesPitch, input);
+        // Four output frames span five input frames, so the pattern repeats every eight.
+        let start = output.len() / 8 * 8 - 80;
+        for index in 0..8 {
+            assert!((output[start + index] - output[index]).abs() < 1.0e-6);
+        }
     }
 
     #[test]

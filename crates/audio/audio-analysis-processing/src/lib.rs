@@ -231,9 +231,10 @@ fn approximate_lufs(
     gate_threshold_db: Option<f32>,
 ) -> Result<f32> {
     let threshold = gate_threshold_db.unwrap_or(f32::NEG_INFINITY);
-    let mut gated_square_sum = 0.0_f32;
+    let frame_spec = FrameSpec::new(frame_series.frame_size, frame_series.hop_size)?;
+    let mut gated_square_sum = 0.0_f64;
     let mut gated_count = 0_usize;
-    for point in &frame_series.points {
+    for (point, (_, frame)) in frame_series.points.iter().zip(frame_spec.frames(samples)) {
         let frame_rms_db = point
             .values
             .get("rms")
@@ -241,18 +242,14 @@ fn approximate_lufs(
             .map(amplitude_to_dbfs)
             .unwrap_or(DBFS_FLOOR);
         if frame_rms_db >= threshold {
-            let start = (point.start_seconds * frame_series.sample_rate as f32).round() as usize;
-            let end = (point.end_seconds * frame_series.sample_rate as f32).round() as usize;
-            for sample in &samples[start.min(samples.len())..end.min(samples.len())] {
-                gated_square_sum += sample * sample;
-                gated_count += 1;
-            }
+            gated_square_sum += frame.iter().copied().map(square).sum::<f64>();
+            gated_count += frame.len();
         }
     }
     let gated_rms = if gated_count == 0 {
         0.0
     } else {
-        (gated_square_sum / gated_count as f32).sqrt()
+        (gated_square_sum / gated_count as f64).sqrt() as f32
     };
     let dbfs = amplitude_to_dbfs(gated_rms);
     Ok((dbfs - 0.691).max(DBFS_FLOOR))
@@ -689,28 +686,32 @@ impl AudioAnalyzer for AudioEnergyAnalyzer {
 
 /// Returns audio buffer rms.
 pub fn audio_buffer_rms(buffer: &AudioBuffer) -> f32 {
-    let (sum, count) = match buffer {
-        AudioBuffer::U8(values) => values.iter().fold((0.0, 0_usize), |(sum, count), value| {
-            let sample = (*value as f32 - 128.0) / 128.0;
-            (sum + sample * sample, count + 1)
-        }),
-        AudioBuffer::I16(values) => values.iter().fold((0.0, 0_usize), |(sum, count), value| {
-            let sample = *value as f32 / i16::MAX as f32;
-            (sum + sample * sample, count + 1)
-        }),
-        AudioBuffer::I32(values) => values.iter().fold((0.0, 0_usize), |(sum, count), value| {
-            let sample = *value as f32 / i32::MAX as f32;
-            (sum + sample * sample, count + 1)
-        }),
-        AudioBuffer::F32(values) => values.iter().fold((0.0, 0_usize), |(sum, count), value| {
-            (sum + value * value, count + 1)
-        }),
+    let square_sum: f64 = match buffer {
+        AudioBuffer::U8(values) => values
+            .iter()
+            .map(|value| square((*value as f32 - 128.0) / 128.0))
+            .sum(),
+        AudioBuffer::I16(values) => values
+            .iter()
+            .map(|value| square(*value as f32 / i16::MAX as f32))
+            .sum(),
+        AudioBuffer::I32(values) => values
+            .iter()
+            .map(|value| square(*value as f32 / i32::MAX as f32))
+            .sum(),
+        AudioBuffer::F32(values) => values.iter().copied().map(square).sum(),
     };
-    if count == 0 {
+    if buffer.is_empty() {
         0.0
     } else {
-        (sum / count as f32).sqrt()
+        (square_sum / buffer.len() as f64).sqrt() as f32
     }
+}
+
+/// Squares in f64: a running f32 sum stops registering samples after a few
+/// minutes of audio.
+fn square(sample: f32) -> f64 {
+    f64::from(sample) * f64::from(sample)
 }
 
 fn map_samples(frame: &AudioFrame<'_>, mut map: impl FnMut(f32) -> f32) -> Result<OwnedAudioFrame> {
@@ -1119,6 +1120,16 @@ mod tests {
         assert!(report.rms_dbfs < report.peak_dbfs);
         assert!(report.crest_factor_db > 0.0);
         assert!(report.approximate_lufs.is_finite());
+    }
+
+    #[test]
+    fn loudness_stays_accurate_for_long_audio() {
+        // Six minutes at 48 kHz, constant -20 dBFS.
+        let samples = vec![0.1; 6 * 60 * 48_000];
+        let report = analyze_loudness(&samples, 48_000, LoudnessOptions::default()).unwrap();
+        assert!((report.rms_dbfs + 20.0).abs() < 1.0e-3);
+        assert!((report.approximate_lufs + 20.691).abs() < 1.0e-3);
+        assert!((audio_buffer_rms(&AudioBuffer::F32(samples)) - 0.1).abs() < 1.0e-6);
     }
 
     #[test]

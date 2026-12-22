@@ -21,6 +21,7 @@ audio-analysis-core.workspace = true
 audio-analysis-recognition.workspace = true
 model-runtime = { workspace = true, optional = true }
 runtime-onnx = { workspace = true, optional = true }
+rustfft = { workspace = true, optional = true }
 ndarray = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
@@ -30,7 +31,7 @@ audio-contracts.workspace = true
 
 [features]
 default = []
-onnx = ["dep:runtime-onnx", "runtime-onnx/onnxruntime"]
+onnx = ["dep:runtime-onnx", "dep:rustfft", "runtime-onnx/onnxruntime"]
 pyannote-core = ["dep:ndarray", "dep:sha2", "dep:hex"]
 pyannote-diarization = ["onnx", "pyannote-core"]
 model-bundles = ["dep:model-runtime"]

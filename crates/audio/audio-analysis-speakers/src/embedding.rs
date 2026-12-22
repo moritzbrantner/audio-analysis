@@ -7,6 +7,8 @@ use audio_analysis_recognition::{
     AudioEmbeddingExtractor, AudioRuntime, SpectralAudioEmbedder, SpectralEmbeddingConfig,
 };
 use audio_contracts::{AudioBuffer, AudioFrame, DetectError, Result};
+#[cfg(feature = "onnx")]
+use rustfft::{num_complex::Complex32, FftPlanner};
 
 #[cfg(feature = "onnx")]
 use crate::errors::model_output_mismatch;
@@ -1187,9 +1189,11 @@ fn logmel_frames(mono: &[f32], mel_bins: usize) -> Result<Vec<Vec<f32>>> {
             .step_by(SPEAKER_FEATURE_HOP)
             .collect::<Vec<_>>()
     };
+    let fft = FftPlanner::<f32>::new().plan_fft_forward(SPEAKER_FEATURE_FFT_SIZE);
+    let mut spectrum = vec![Complex32::default(); SPEAKER_FEATURE_FFT_SIZE];
     let mut frames = Vec::with_capacity(frame_starts.len().max(1));
     for start in frame_starts {
-        let mut frame = vec![0.0_f32; SPEAKER_FEATURE_FFT_SIZE];
+        spectrum.fill(Complex32::default());
         for index in 0..SPEAKER_FEATURE_FRAME_LENGTH {
             let sample_index = start + index;
             let current = mono.get(sample_index).copied().unwrap_or(0.0);
@@ -1198,15 +1202,15 @@ fn logmel_frames(mono: &[f32], mel_bins: usize) -> Result<Vec<Vec<f32>>> {
             } else {
                 mono.get(sample_index - 1).copied().unwrap_or(0.0)
             };
-            frame[index] = (current - SPEAKER_FEATURE_PREEMPHASIS * previous) * window[index];
+            spectrum[index].re = (current - SPEAKER_FEATURE_PREEMPHASIS * previous) * window[index];
         }
-        let power = power_spectrum(&frame);
+        fft.process(&mut spectrum);
         let mut mel = Vec::with_capacity(mel_bins);
         for filter in &filters {
             let energy = filter
                 .iter()
-                .enumerate()
-                .map(|(bin, weight)| power[bin] * weight)
+                .zip(&spectrum)
+                .map(|(weight, bin)| bin.norm_sqr() * weight)
                 .sum::<f32>()
                 .max(SPEAKER_FEATURE_LOG_FLOOR);
             mel.push(energy.ln());
@@ -1229,24 +1233,6 @@ fn hamming_window(length: usize) -> Vec<f32> {
             0.54 - 0.46 * ((2.0 * std::f32::consts::PI * index as f32) / (length - 1) as f32).cos()
         })
         .collect()
-}
-
-#[cfg(feature = "onnx")]
-fn power_spectrum(frame: &[f32]) -> Vec<f32> {
-    let bins = SPEAKER_FEATURE_FFT_SIZE / 2 + 1;
-    let mut power = vec![0.0_f32; bins];
-    for (bin, value) in power.iter_mut().enumerate() {
-        let mut real = 0.0_f32;
-        let mut imag = 0.0_f32;
-        for (index, sample) in frame.iter().enumerate() {
-            let angle = -2.0 * std::f32::consts::PI * bin as f32 * index as f32
-                / SPEAKER_FEATURE_FFT_SIZE as f32;
-            real += sample * angle.cos();
-            imag += sample * angle.sin();
-        }
-        *value = real.mul_add(real, imag * imag);
-    }
-    power
 }
 
 #[cfg(feature = "onnx")]
@@ -1385,4 +1371,52 @@ fn normalize_values(values: &mut [f32]) -> Result<()> {
         *value /= norm;
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "onnx"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logmel_frames_match_a_double_precision_dft() {
+        let mono = (0..720)
+            .map(|index| {
+                let phase = index as f32;
+                0.3 * (phase * 0.1).sin() + 0.02 * (phase * 1.7).sin() + 0.001 * (phase * 2.9).cos()
+            })
+            .collect::<Vec<_>>();
+        let window = hamming_window(SPEAKER_FEATURE_FRAME_LENGTH);
+        let filters = mel_filterbank(80, SPEAKER_FEATURE_FFT_SIZE, 16_000, 20.0, 8_000.0);
+        let frames = logmel_frames(&mono, 80).unwrap();
+        assert_eq!(frames.len(), 3);
+
+        for (frame_index, frame) in frames.iter().enumerate() {
+            let start = frame_index * SPEAKER_FEATURE_HOP;
+            let power = (0..=SPEAKER_FEATURE_FFT_SIZE / 2)
+                .map(|bin| {
+                    let (mut real, mut imag) = (0.0_f64, 0.0_f64);
+                    for (index, weight) in window.iter().enumerate() {
+                        let position = start + index;
+                        let previous = position.checked_sub(1).map_or(0.0, |index| mono[index]);
+                        let sample = (mono[position] - 0.97 * previous) * weight;
+                        let angle = -std::f64::consts::TAU * (bin * index) as f64
+                            / SPEAKER_FEATURE_FFT_SIZE as f64;
+                        real += f64::from(sample) * angle.cos();
+                        imag += f64::from(sample) * angle.sin();
+                    }
+                    real * real + imag * imag
+                })
+                .collect::<Vec<_>>();
+            for (mel, filter) in filters.iter().enumerate() {
+                let energy = filter
+                    .iter()
+                    .zip(&power)
+                    .map(|(weight, power)| f64::from(*weight) * power)
+                    .sum::<f64>();
+                let expected = energy.max(f64::from(SPEAKER_FEATURE_LOG_FLOOR)).ln();
+                let error = (f64::from(frame[mel]) - expected).abs();
+                assert!(error < 1.0e-4, "frame {frame_index}, mel {mel}: {error}");
+            }
+        }
+    }
 }

@@ -4246,3 +4246,67 @@ fn ctc_alignment_wav2vec2_smoke_when_requested() {
             .any(|item| item == "returnCharAlignments=true"));
     }
 }
+
+fn sampled_tone(freq_hz: f64, sample_rate: u32, seconds: f64) -> Vec<f32> {
+    (0..(f64::from(sample_rate) * seconds) as usize)
+        .map(|index| {
+            let phase = std::f64::consts::TAU * freq_hz * index as f64 / f64::from(sample_rate);
+            (0.5 * phase.sin()) as f32
+        })
+        .collect()
+}
+
+fn resampled_to_16khz(samples: Vec<f32>, sample_rate: u32) -> Vec<f32> {
+    LoadedAudio::mono_16khz_from_source(&TranscriptionSource::Samples {
+        samples,
+        sample_rate,
+        channels: 1,
+        source: None,
+    })
+    .unwrap()
+    .samples
+}
+
+#[test]
+fn resampling_removes_content_above_8_khz() {
+    for (freq_hz, sample_rate) in [(12_000.0, 48_000), (9_000.0, 48_000), (12_000.0, 44_100)] {
+        let output = resampled_to_16khz(sampled_tone(freq_hz, sample_rate, 1.0), sample_rate);
+        assert_eq!(output.len(), 16_000);
+        // Skip the edges, where the tone starts and stops abruptly.
+        let peak = output[1_000..15_000]
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        assert!(
+            peak < 0.5e-3,
+            "{freq_hz} Hz at {sample_rate} Hz left {peak}"
+        );
+    }
+}
+
+#[test]
+fn resampling_keeps_speech_band_level_and_timing() {
+    for sample_rate in [8_000, 11_025, 22_050, 32_000, 44_100, 48_000, 96_000] {
+        for freq_hz in [100.0, 1_000.0, 3_000.0, 5_000.0, 7_000.0] {
+            if freq_hz > f64::from(sample_rate) * 0.43 {
+                continue;
+            }
+            let output = resampled_to_16khz(sampled_tone(freq_hz, sample_rate, 1.0), sample_rate);
+            let expected = sampled_tone(freq_hz, 16_000, 1.0);
+            assert_eq!(output.len(), expected.len());
+            // Comparing sample by sample also rejects any delay.
+            for index in 1_000..15_000 {
+                let error = (output[index] - expected[index]).abs();
+                assert!(
+                    error < 2.0e-3,
+                    "{freq_hz} Hz at {sample_rate} Hz, sample {index}: {error}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn resampling_handles_very_short_audio() {
+    assert_eq!(resampled_to_16khz(vec![0.5], 48_000).len(), 1);
+    assert_eq!(resampled_to_16khz(vec![0.5; 100], 44_100).len(), 36);
+}

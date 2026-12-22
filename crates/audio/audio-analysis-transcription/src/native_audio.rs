@@ -3,7 +3,7 @@ use std::path::Path;
 use media_core::{DetectError, Result};
 
 use crate::{
-    invalid_request, normalize_samples_source, resample_linear, LoadedAudio, TranscriptionSource,
+    invalid_request, normalize_samples_source, resample_to_16khz, LoadedAudio, TranscriptionSource,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,7 +185,7 @@ fn load_wav_mono_16khz_with_input_sample_rate(path: &Path) -> Result<(LoadedAudi
     let samples = if spec.sample_rate == 16_000 {
         mono
     } else {
-        resample_linear(&mono, spec.sample_rate, 16_000)
+        resample_to_16khz(&mono, spec.sample_rate)?
     };
     Ok((
         LoadedAudio {

@@ -1,6 +1,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
+use std::thread::JoinHandle;
 
 use audio_contracts::{
     AudioBuffer, AudioSampleFormat, DetectError, OwnedAudioFrame, Result, Timebase, Timestamp,
@@ -277,6 +278,8 @@ pub struct FfmpegAudioSource {
     source_info: MediaSourceInfo,
     child: Child,
     stdout: ChildStdout,
+    /// Drains stderr so FFmpeg never blocks on a full pipe; yields its last bytes.
+    stderr_tail: Option<JoinHandle<Vec<u8>>>,
     next_sample_index: u64,
     samples_per_chunk: usize,
 }
@@ -342,12 +345,15 @@ impl FfmpegAudioSource {
                 message: "native probing does not provide decode in this extraction".into(),
             });
         }
-        let source_info =
-            MediaSourceInfo::recorded(metadata.input.clone()).with_audio(AudioStreamInfo {
-                sample_rate: metadata.sample_rate,
-                channels: metadata.channels,
-                sample_format: AudioSampleFormat::F32,
-            });
+        let source_info = match metadata.mode {
+            SourceMode::Recorded => MediaSourceInfo::recorded(metadata.input.clone()),
+            SourceMode::Live => MediaSourceInfo::live(metadata.input.clone()),
+        }
+        .with_audio(AudioStreamInfo {
+            sample_rate: metadata.sample_rate,
+            channels: metadata.channels,
+            sample_format: AudioSampleFormat::F32,
+        });
         let selected = options.audio_stream_index.unwrap_or(0);
         let mut command = Command::new("ffmpeg");
         command
@@ -366,11 +372,16 @@ impl FfmpegAudioSource {
                 input,
                 message: "ffmpeg stdout pipe unavailable".into(),
             })?;
+        let stderr_tail = child
+            .stderr
+            .take()
+            .map(|stderr| std::thread::spawn(move || read_tail(stderr)));
         Ok(Self {
             metadata,
             source_info,
             child,
             stdout,
+            stderr_tail,
             next_sample_index: 0,
             samples_per_chunk: options.samples_per_chunk.max(1),
         })
@@ -388,7 +399,7 @@ impl FfmpegAudioSource {
         let mut offset = 0;
         while offset < target {
             match self.stdout.read(&mut bytes[offset..]) {
-                Ok(0) if offset == 0 => return Ok(None),
+                Ok(0) if offset == 0 => return self.finish_decode(),
                 Ok(0) => break,
                 Ok(count) => offset += count,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
@@ -397,7 +408,7 @@ impl FfmpegAudioSource {
         }
         bytes.truncate(offset - (offset % frame_bytes));
         if bytes.is_empty() {
-            return Ok(None);
+            return self.finish_decode();
         }
         let samples = bytes
             .chunks_exact(4)
@@ -416,6 +427,35 @@ impl FfmpegAudioSource {
         )
         .map(Some)
     }
+
+    /// Ends the stream, or reports a decode that failed instead of passing it off as complete.
+    fn finish_decode(&mut self) -> Result<Option<OwnedAudioFrame>> {
+        let status = self.child.wait()?;
+        if status.success() {
+            return Ok(None);
+        }
+        let tail = self
+            .stderr_tail
+            .take()
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
+        Err(DetectError::Source(format!(
+            "ffmpeg failed to decode `{}` ({status}): {}",
+            self.metadata.input,
+            String::from_utf8_lossy(&tail).trim()
+        )))
+    }
+}
+
+fn read_tail(mut stderr: ChildStderr) -> Vec<u8> {
+    const TAIL_BYTES: usize = 4096;
+    let mut tail = Vec::new();
+    let mut chunk = [0_u8; TAIL_BYTES];
+    while let Ok(count @ 1..) = stderr.read(&mut chunk) {
+        tail.extend_from_slice(&chunk[..count]);
+        tail.drain(..tail.len().saturating_sub(TAIL_BYTES));
+    }
+    tail
 }
 
 impl Drop for FfmpegAudioSource {

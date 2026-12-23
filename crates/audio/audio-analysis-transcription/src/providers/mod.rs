@@ -1,6 +1,9 @@
 //! Provider traits, request/response DTOs and the small provider adapters.
 
 use crate::*;
+use rubato::{
+    audioadapter_buffers::direct::InterleavedSlice, Fft, FixedSync, Resampler, WindowFunction,
+};
 
 mod candle;
 mod diarization;
@@ -347,7 +350,7 @@ pub(crate) fn normalize_samples_source(
     let samples = if sample_rate == 16_000 {
         mono
     } else {
-        resample_linear(&mono, sample_rate, 16_000)
+        resample_to_16khz(&mono, sample_rate)?
     };
     Ok(LoadedAudio {
         samples,
@@ -357,22 +360,49 @@ pub(crate) fn normalize_samples_source(
     })
 }
 
-pub(crate) fn resample_linear(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
-    if samples.is_empty() || from_rate == to_rate {
-        return samples.to_vec();
+/// Converts mono audio to 16 kHz, filtering out content the lower rate cannot
+/// hold so that it does not alias into the speech band. Adds no delay.
+pub(crate) fn resample_to_16khz(samples: &[f32], from_rate: u32) -> Result<Vec<f32>> {
+    // Least input frames per FFT block: flat to 7.4 kHz from 48 kHz input.
+    const MIN_BLOCK_FRAMES: usize = 1024;
+    // Block size grows with the rate when it shares no factor with 16 kHz.
+    const MAX_RATE: u32 = 1_000_000;
+    if from_rate > MAX_RATE {
+        return Err(invalid_request(format!(
+            "unsupported sample rate {from_rate} Hz; expected at most {MAX_RATE} Hz"
+        )));
     }
-    let output_len = ((samples.len() as f64 * to_rate as f64) / from_rate as f64)
+    let (mut divisor, mut remainder) = (from_rate as usize, 16_000);
+    while remainder != 0 {
+        (divisor, remainder) = (remainder, divisor % remainder);
+    }
+    // Blocks hold whole periods of the rate ratio. An even count keeps half a
+    // block, the filter delay that gets trimmed, a whole number of samples.
+    let unit = from_rate as usize / divisor;
+    let block_frames = unit * MIN_BLOCK_FRAMES.div_ceil(unit).next_multiple_of(2);
+    let resample_error =
+        |error: &dyn std::fmt::Display| invalid_request(format!("failed to resample: {error}"));
+    let mut resampler = Fft::<f32>::new_custom(
+        from_rate as usize,
+        16_000,
+        block_frames,
+        1,
+        1,
+        WindowFunction::BlackmanHarris2,
+        FixedSync::Both,
+    )
+    .map_err(|error| resample_error(&error))?;
+    let input =
+        InterleavedSlice::new(samples, 1, samples.len()).map_err(|error| resample_error(&error))?;
+    let mut output = resampler
+        .process_all(&input, samples.len(), None)
+        .map_err(|error| resample_error(&error))?
+        .take_data();
+    let output_len = (samples.len() as f64 * 16_000.0 / f64::from(from_rate))
         .round()
         .max(1.0) as usize;
-    (0..output_len)
-        .map(|index| {
-            let position = index as f64 * from_rate as f64 / to_rate as f64;
-            let left = position.floor() as usize;
-            let right = (left + 1).min(samples.len() - 1);
-            let frac = (position - left as f64) as f32;
-            samples[left] * (1.0 - frac) + samples[right] * frac
-        })
-        .collect()
+    output.resize(output_len, 0.0);
+    Ok(output)
 }
 
 #[cfg(not(feature = "alignment"))]

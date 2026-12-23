@@ -169,6 +169,7 @@ impl CandleWhisperSession {
         let mut attempted_temperatures = Vec::new();
         let mut no_speech_rejected = false;
         let mut compression_rejected_windows = 0_usize;
+        let mut resumed_window_tails = 0_usize;
         let mut window_decode_evidence = Vec::new();
         let mut prompt_state = WhisperRequestPromptState::new(decode);
         self.encoder_duration_seconds = 0.0;
@@ -264,6 +265,7 @@ impl CandleWhisperSession {
                     .extend(timed.diagnostics.attempted_temperatures.iter().copied());
                 no_speech_rejected |= timed.diagnostics.no_speech_rejected;
                 compression_rejected_windows += usize::from(timed.diagnostics.compression_rejected);
+                resumed_window_tails += timed.diagnostics.resumed_tail_count;
                 if let Some(reason) = timed.fallback_reason {
                     if !timing_fallbacks.contains(&reason) {
                         timing_fallbacks.push(reason);
@@ -435,6 +437,7 @@ impl CandleWhisperSession {
         diagnostics.push(format!(
             "timestampSegmentsRejected={rejected_timestamp_segments}"
         ));
+        diagnostics.push(format!("resumedWindowTails={resumed_window_tails}"));
         diagnostics.extend([
             format!("batchExecution={observed_batch_execution}"),
             format!("generation={}", generation_label(observed_batch_execution)),
@@ -614,9 +617,8 @@ impl CandleWhisperSession {
             }
             CandleWhisperTimingMode::Auto => {
                 if timestamp_spec_for_timing_mode(&self.tokenizer, mode)?.is_some() {
-                    let decoded = self.decode_window(
+                    let decoded = self.decode_timestamp_window_to_end(
                         samples,
-                        WhisperDecodeMode::TimestampTokens,
                         feature_extractor_mode,
                         decode,
                     )?;
@@ -658,12 +660,8 @@ impl CandleWhisperSession {
             }
             CandleWhisperTimingMode::TimestampTokensRequired => {
                 timestamp_spec_for_timing_mode(&self.tokenizer, mode)?;
-                let decoded = self.decode_window(
-                    samples,
-                    WhisperDecodeMode::TimestampTokens,
-                    feature_extractor_mode,
-                    decode,
-                )?;
+                let decoded =
+                    self.decode_timestamp_window_to_end(samples, feature_extractor_mode, decode)?;
                 let diagnostics = decoded.diagnostics.clone();
                 if !has_stable_timestamp_segments(&decoded.window, samples) {
                     return Err(model_output_mismatch(
@@ -723,12 +721,8 @@ impl CandleWhisperSession {
                     }
                     return Ok(fallback);
                 }
-                let timestamp_decoded = self.decode_window_batch(
-                    windows,
-                    WhisperDecodeMode::TimestampTokens,
-                    feature_extractor_mode,
-                    decode,
-                )?;
+                let timestamp_decoded =
+                    self.decode_timestamp_windows_to_end(windows, feature_extractor_mode, decode)?;
                 let mut results: Vec<Option<WhisperTimedWindow>> = vec![None; windows.len()];
                 let mut fallback_indices = Vec::new();
                 for (index, (window, decoded)) in windows.iter().zip(timestamp_decoded).enumerate()
@@ -780,12 +774,8 @@ impl CandleWhisperSession {
             }
             CandleWhisperTimingMode::TimestampTokensRequired => {
                 timestamp_spec_for_timing_mode(&self.tokenizer, mode)?;
-                let decoded = self.decode_window_batch(
-                    windows,
-                    WhisperDecodeMode::TimestampTokens,
-                    feature_extractor_mode,
-                    decode,
-                )?;
+                let decoded =
+                    self.decode_timestamp_windows_to_end(windows, feature_extractor_mode, decode)?;
                 decoded
                     .into_iter()
                     .zip(windows)
@@ -807,6 +797,71 @@ impl CandleWhisperSession {
                     .collect()
             }
         }
+    }
+
+    /// Timestamp-token decode of one window, continued over the audio the model left unread
+    /// (see [`decode_unread_tails`]).
+    fn decode_timestamp_window_to_end(
+        &mut self,
+        samples: &[f32],
+        feature_extractor_mode: WhisperFeatureExtractorMode,
+        decode: &CandleWhisperDecodeRequestConfig,
+    ) -> Result<WhisperDecodeOutput> {
+        let first = self.decode_window(
+            samples,
+            WhisperDecodeMode::TimestampTokens,
+            feature_extractor_mode,
+            decode,
+        )?;
+        decode_unread_tails(samples, first, |tail, preceding_tokens| {
+            self.decode_tail(tail, preceding_tokens, feature_extractor_mode, decode)
+        })
+    }
+
+    /// Timestamp-token decode of a window's unread tail, prompted with the request prompt
+    /// followed by the tokens of the window's text before the tail.
+    fn decode_tail(
+        &mut self,
+        tail: &[f32],
+        preceding_tokens: &[u32],
+        feature_extractor_mode: WhisperFeatureExtractorMode,
+        decode: &CandleWhisperDecodeRequestConfig,
+    ) -> Result<WhisperDecodeOutput> {
+        let mut decode = decode.clone();
+        decode
+            .initial_prompt_tokens
+            .extend_from_slice(preceding_tokens);
+        self.decode_window(
+            tail,
+            WhisperDecodeMode::TimestampTokens,
+            feature_extractor_mode,
+            &decode,
+        )
+    }
+
+    /// [`Self::decode_timestamp_window_to_end`] for a batch: the windows are decoded together,
+    /// their unread tails one by one.
+    fn decode_timestamp_windows_to_end(
+        &mut self,
+        windows: &[ChunkWindow],
+        feature_extractor_mode: WhisperFeatureExtractorMode,
+        decode: &CandleWhisperDecodeRequestConfig,
+    ) -> Result<Vec<WhisperDecodeOutput>> {
+        let decoded = self.decode_window_batch(
+            windows,
+            WhisperDecodeMode::TimestampTokens,
+            feature_extractor_mode,
+            decode,
+        )?;
+        windows
+            .iter()
+            .zip(decoded)
+            .map(|(window, first)| {
+                decode_unread_tails(&window.samples, first, |tail, preceding_tokens| {
+                    self.decode_tail(tail, preceding_tokens, feature_extractor_mode, decode)
+                })
+            })
+            .collect()
     }
 
     fn decode_window(
@@ -981,32 +1036,21 @@ impl CandleWhisperSession {
             ..WhisperDecodeDiagnostics::default()
         };
         generation_stats.extend(&mut diagnostics);
+        let untimed = WhisperDecodedWindow {
+            text: decoded_text,
+            segments: Vec::new(),
+        };
         match mode {
             WhisperDecodeMode::WithoutTimestamps => Ok(WhisperDecodeOutput {
-                window: WhisperDecodedWindow {
-                    text: decoded_text,
-                    segments: Vec::new(),
-                },
+                window: untimed,
+                unread_tail: None,
                 diagnostics,
             }),
-            WhisperDecodeMode::TimestampTokens => {
-                decode_timestamp_window(&self.tokenizer, &token_ids)?
-                    .map(|window| {
-                        Ok(WhisperDecodeOutput {
-                            window,
-                            diagnostics: diagnostics.clone(),
-                        })
-                    })
-                    .unwrap_or_else(|| {
-                        Ok(WhisperDecodeOutput {
-                            window: WhisperDecodedWindow {
-                                text: decoded_text,
-                                segments: Vec::new(),
-                            },
-                            diagnostics,
-                        })
-                    })
-            }
+            WhisperDecodeMode::TimestampTokens => Ok(WhisperDecodeOutput {
+                window: decode_timestamp_window(&self.tokenizer, &token_ids)?.unwrap_or(untimed),
+                unread_tail: unread_tail(&self.tokenizer, &token_ids)?,
+                diagnostics,
+            }),
         }
     }
 }
@@ -1023,9 +1067,105 @@ pub(super) fn decoder_threads_diagnostic(
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct WhisperDecodeOutput {
-    window: WhisperDecodedWindow,
-    diagnostics: WhisperDecodeDiagnostics,
+pub(super) struct WhisperDecodeOutput {
+    pub(super) window: WhisperDecodedWindow,
+    /// Set by a timestamp decode that stopped before the end of its audio.
+    pub(super) unread_tail: Option<WhisperUnreadTail>,
+    pub(super) diagnostics: WhisperDecodeDiagnostics,
+}
+
+/// A tail shorter than this is not decoded on its own: Whisper invents words ("you",
+/// "Thank you.") for sub-second windows.
+const MIN_RESUMED_TAIL_SECONDS: f64 = 0.5;
+
+/// Upper bound on continuations of one window. A 30 s window whose audio stops inside an
+/// utterance needs one; the bound keeps a model that never closes a segment from looping.
+const MAX_TAIL_RESUMPTIONS: usize = 4;
+
+/// Decodes the audio a timestamp decode left unread, so that a window is transcribed to its end.
+///
+/// `first` is the timestamp decode of `samples`. While a decode reports an unread tail (see
+/// [`unread_tail`]), `decode_tail` decodes the samples from that tail's start, and the segments
+/// closed before it are kept. `decode_tail` also receives the tokens of those segments: the tail
+/// is a few seconds from the middle of a sentence, and Whisper hears it better with the
+/// preceding text as its prompt. The result holds all segments on the time axis of `samples`. A
+/// tail decode without usable timestamps contributes one segment that spans the tail. Without
+/// this, a speech chunk that ends inside an utterance loses the part of that utterance it
+/// contains: the next chunk starts after it.
+pub(super) fn decode_unread_tails(
+    samples: &[f32],
+    first: WhisperDecodeOutput,
+    mut decode_tail: impl FnMut(&[f32], &[u32]) -> Result<WhisperDecodeOutput>,
+) -> Result<WhisperDecodeOutput> {
+    let sample_rate = whisper::SAMPLE_RATE as f64;
+    let min_tail_samples = (MIN_RESUMED_TAIL_SECONDS * sample_rate) as usize;
+    let mut segments = Vec::new();
+    let mut token_ids = Vec::new();
+    let mut diagnostics = first.diagnostics.clone();
+    let mut offset = 0_usize;
+    let mut current = first;
+    while diagnostics.resumed_tail_count < MAX_TAIL_RESUMPTIONS {
+        let Some(tail) = current.unread_tail.take() else {
+            break;
+        };
+        let tail_offset = offset + (tail.start_seconds * sample_rate).round() as usize;
+        // No progress, or too little audio left to decode on its own.
+        if tail_offset == offset || samples.len().saturating_sub(tail_offset) < min_tail_samples {
+            current.unread_tail = Some(tail);
+            break;
+        }
+        segments.extend(shifted(tail.segments, offset as f64 / sample_rate));
+        token_ids
+            .extend_from_slice(&current.diagnostics.decoded_token_ids[..tail.closed_token_count]);
+        let decoded = decode_tail(&samples[tail_offset..], &token_ids)?;
+        diagnostics.add_generation_counts_from(&decoded.diagnostics);
+        diagnostics
+            .attempted_temperatures
+            .extend(decoded.diagnostics.attempted_temperatures.iter().copied());
+        diagnostics.resumed_tail_count += 1;
+        offset = tail_offset;
+        current = decoded;
+    }
+    if diagnostics.resumed_tail_count == 0 {
+        return Ok(current);
+    }
+    let offset_seconds = offset as f64 / sample_rate;
+    if current.window.segments.is_empty() {
+        let text = current.window.text.trim();
+        if !text.is_empty() {
+            segments.push(WhisperDecodedSegment {
+                text: text.to_string(),
+                start_seconds: offset_seconds,
+                end_seconds: samples.len() as f64 / sample_rate,
+                token_ids: current.diagnostics.decoded_token_ids.clone(),
+            });
+        }
+    } else {
+        segments.extend(shifted(current.window.segments, offset_seconds));
+    }
+    token_ids.extend_from_slice(&current.diagnostics.decoded_token_ids);
+    diagnostics.decoded_token_ids = token_ids;
+    let text = segments
+        .iter()
+        .map(|segment| segment.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(WhisperDecodeOutput {
+        window: WhisperDecodedWindow { text, segments },
+        unread_tail: None,
+        diagnostics,
+    })
+}
+
+fn shifted(
+    segments: Vec<WhisperDecodedSegment>,
+    seconds: f64,
+) -> impl Iterator<Item = WhisperDecodedSegment> {
+    segments.into_iter().map(move |mut segment| {
+        segment.start_seconds += seconds;
+        segment.end_seconds += seconds;
+        segment
+    })
 }
 
 fn candle_batch_size(options: &CandleWhisperOptions, chunk_count: usize) -> usize {

@@ -117,6 +117,8 @@ pub(super) struct WhisperDecodeDiagnostics {
     pub(super) attempted_temperatures: Vec<f64>,
     pub(super) no_speech_rejected: bool,
     pub(super) compression_rejected: bool,
+    /// Decodes that continued this window from the start of an unread tail.
+    pub(super) resumed_tail_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]

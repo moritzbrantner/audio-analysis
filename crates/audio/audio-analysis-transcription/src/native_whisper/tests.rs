@@ -2057,6 +2057,196 @@ fn timestamp_decode_uses_text_between_timestamp_pairs() {
 }
 
 #[test]
+fn a_start_timestamp_without_text_marks_the_unread_tail() {
+    let tokenizer = timestamp_test_tokenizer();
+    // "hello" from 0 s to 1 s, then the start of an utterance the window cuts off.
+    let tail = unread_tail(&tokenizer, &[100, 10, 150, 150])
+        .unwrap()
+        .unwrap();
+    assert_eq!(tail.start_seconds, 1.0);
+    assert_eq!(tail.closed_token_count, 3);
+    assert_eq!(tail.segments.len(), 1);
+    assert_eq!(tail.segments[0].text, "hello");
+
+    // The start timestamp may be later than the previous segment's end.
+    let later = unread_tail(&tokenizer, &[100, 10, 150, 200])
+        .unwrap()
+        .unwrap();
+    assert_eq!(later.start_seconds, 2.0);
+    assert_eq!(later.closed_token_count, 3);
+}
+
+#[test]
+fn text_no_timestamp_ends_belongs_to_the_unread_tail() {
+    let tokenizer = timestamp_test_tokenizer();
+    let tail = unread_tail(&tokenizer, &[100, 10, 150, 150, 11])
+        .unwrap()
+        .unwrap();
+    assert_eq!(tail.start_seconds, 1.0);
+    assert_eq!(tail.closed_token_count, 3);
+    assert_eq!(tail.segments.len(), 1);
+}
+
+#[test]
+fn a_window_that_ends_with_a_closed_segment_has_no_unread_tail() {
+    let tokenizer = timestamp_test_tokenizer();
+    assert_eq!(unread_tail(&tokenizer, &[100, 10, 150]).unwrap(), None);
+    assert_eq!(
+        unread_tail(&tokenizer, &[100, 10, 150, 150, 11, 200]).unwrap(),
+        None
+    );
+    // Without timestamps there is no time to continue from.
+    assert_eq!(unread_tail(&tokenizer, &[10, 11]).unwrap(), None);
+}
+
+/// The output `tokens_to_decode_output` builds for a timestamp decode that generated `token_ids`.
+fn timestamp_decode_output(tokenizer: &Tokenizer, token_ids: &[u32]) -> WhisperDecodeOutput {
+    WhisperDecodeOutput {
+        window: decode_timestamp_window(tokenizer, token_ids)
+            .unwrap()
+            .unwrap_or_else(|| WhisperDecodedWindow {
+                text: decode_text_tokens(tokenizer, token_ids).unwrap(),
+                segments: Vec::new(),
+            }),
+        unread_tail: unread_tail(tokenizer, token_ids).unwrap(),
+        diagnostics: WhisperDecodeDiagnostics {
+            decoded_token_ids: token_ids.to_vec(),
+            generated_token_count: token_ids.len(),
+            attempted_temperatures: vec![0.0],
+            ..WhisperDecodeDiagnostics::default()
+        },
+    }
+}
+
+fn segment_times(output: &WhisperDecodeOutput) -> Vec<(&str, f64, f64)> {
+    output
+        .window
+        .segments
+        .iter()
+        .map(|segment| {
+            (
+                segment.text.as_str(),
+                segment.start_seconds,
+                segment.end_seconds,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn an_unread_tail_is_decoded_from_its_start_and_appended_on_the_window_time_axis() {
+    let tokenizer = timestamp_test_tokenizer();
+    let samples = vec![0.0; 16_000 * 3];
+    let first = timestamp_decode_output(&tokenizer, &[100, 10, 150, 150]);
+    let mut tail_calls = Vec::new();
+
+    let decoded = decode_unread_tails(&samples, first, |tail, preceding_tokens| {
+        tail_calls.push((tail.len(), preceding_tokens.to_vec()));
+        Ok(timestamp_decode_output(&tokenizer, &[100, 11, 150]))
+    })
+    .unwrap();
+
+    // The tail starts at 1 s and is prompted with the tokens of the text before it.
+    assert_eq!(tail_calls, vec![(16_000 * 2, vec![100, 10, 150])]);
+    assert_eq!(
+        segment_times(&decoded),
+        vec![("hello", 0.0, 1.0), ("world", 1.0, 2.0)]
+    );
+    assert_eq!(decoded.window.text, "hello world");
+    assert_eq!(decoded.unread_tail, None);
+    // The tokens of the closed segments and of the tail, without the dangling start timestamp.
+    assert_eq!(
+        decoded.diagnostics.decoded_token_ids,
+        vec![100, 10, 150, 100, 11, 150]
+    );
+    assert_eq!(decoded.diagnostics.generated_token_count, 7);
+    assert_eq!(decoded.diagnostics.attempted_temperatures, vec![0.0, 0.0]);
+    assert_eq!(decoded.diagnostics.resumed_tail_count, 1);
+}
+
+#[test]
+fn unclosed_text_is_decoded_again_with_the_tail_instead_of_dropping_the_timestamps() {
+    let tokenizer = timestamp_test_tokenizer();
+    let samples = vec![0.0; 16_000 * 3];
+    let first = timestamp_decode_output(&tokenizer, &[100, 10, 150, 150, 11]);
+    assert!(first.window.segments.is_empty());
+
+    let decoded = decode_unread_tails(&samples, first, |_, _| {
+        Ok(timestamp_decode_output(&tokenizer, &[100, 11, 12, 150]))
+    })
+    .unwrap();
+
+    assert_eq!(
+        segment_times(&decoded),
+        vec![("hello", 0.0, 1.0), ("world again", 1.0, 2.0)]
+    );
+}
+
+#[test]
+fn a_tail_decode_without_timestamps_becomes_one_segment_over_the_tail() {
+    let tokenizer = timestamp_test_tokenizer();
+    let samples = vec![0.0; 16_000 * 3];
+    let first = timestamp_decode_output(&tokenizer, &[100, 10, 150, 150]);
+
+    let decoded = decode_unread_tails(&samples, first, |_, _| {
+        Ok(timestamp_decode_output(&tokenizer, &[11]))
+    })
+    .unwrap();
+
+    assert_eq!(
+        segment_times(&decoded),
+        vec![("hello", 0.0, 1.0), ("world", 1.0, 3.0)]
+    );
+}
+
+#[test]
+fn a_tail_too_short_to_decode_or_without_progress_is_left_alone() {
+    let tokenizer = timestamp_test_tokenizer();
+    let never = |_: &[f32], _: &[u32]| -> Result<WhisperDecodeOutput> {
+        panic!("the tail must not be decoded")
+    };
+
+    // 0.2 s of audio after the start timestamp.
+    let short = vec![0.0; 16_000 + 3_200];
+    let first = timestamp_decode_output(&tokenizer, &[100, 10, 150, 150]);
+    assert_eq!(
+        decode_unread_tails(&short, first.clone(), never).unwrap(),
+        first
+    );
+
+    // The model opens a segment at 0 s and says nothing: decoding again would not advance.
+    let samples = vec![0.0; 16_000 * 3];
+    let silent = timestamp_decode_output(&tokenizer, &[100]);
+    assert_eq!(
+        decode_unread_tails(&samples, silent.clone(), never).unwrap(),
+        silent
+    );
+}
+
+#[test]
+fn a_model_that_never_closes_the_window_is_resumed_a_bounded_number_of_times() {
+    let tokenizer = timestamp_test_tokenizer();
+    let samples = vec![0.0; 16_000 * 30];
+    let first = timestamp_decode_output(&tokenizer, &[100, 10, 150, 150]);
+    let mut calls = 0;
+
+    let decoded = decode_unread_tails(&samples, first, |_, _| {
+        calls += 1;
+        Ok(timestamp_decode_output(&tokenizer, &[100, 10, 150, 150]))
+    })
+    .unwrap();
+
+    assert_eq!(calls, 4);
+    assert_eq!(decoded.diagnostics.resumed_tail_count, 4);
+    assert_eq!(
+        segment_times(&decoded),
+        (0..5)
+            .map(|second| ("hello", second as f64, second as f64 + 1.0))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn timestamp_logit_rules_select_timestamp_when_timestamp_mass_wins() {
     let spec = WhisperTimestampSpec {
         begin_token_id: 10,

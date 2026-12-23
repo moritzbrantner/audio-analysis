@@ -12,7 +12,7 @@
     "preview": "vite preview --host 0.0.0.0"
   },
   "dependencies": {
-    "@moritzbrantner/audio-app-ui": "workspace:*",
+    "@moritzbrantner/analysis-workbench": "catalog:",
     "@moritzbrantner/audio-generation-midi-wasm": "workspace:*",
     "@vitejs/plugin-react": "^5.1.2",
     "react": "^19.2.5",

@@ -17,13 +17,5 @@
   ],
   "required_consumer_checks": ["native-whisperx temporary-patch matrix"],
   "external_prerequisites": [],
-  "private_adapter_prerequisite": {
-    "package": "@moritzbrantner/audio-app-ui",
-    "required_before_app_adapter_readiness": [
-      "separate publication-or-bundling decision",
-      "isolated consumer installation and adapter exercise"
-    ],
-    "publication_authorized_by_this_plan": false
-  },
   "publication_authorized": false
 }

@@ -12,6 +12,6 @@ jobs:
   score-history:
     permissions:
       contents: write
-    uses: moritzbrantner/reusable-workflows/.github/workflows/coding-tooling-score-history.yml@27bcfd648f5fdf3f08b3e4b1adc96ccce28508bc
+    uses: moritzbrantner/reusable-workflows/.github/workflows/coding-tooling-score-history.yml@db09812c4c69770813646e205b012fd21e11a4f6
     with:
       tier: fast

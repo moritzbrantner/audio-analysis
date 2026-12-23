@@ -2,9 +2,14 @@
   "name": "@moritzbrantner/audio-analysis-workspace",
   "private": true,
   "type": "module",
-  "workspaces": [
-    "packages/*"
-  ],
+  "workspaces": {
+    "packages": [
+      "packages/*"
+    ],
+    "catalog": {
+      "@moritzbrantner/analysis-workbench": "github:moritzbrantner/platform-packages#dd88989d4ca4244c6a7a88e73d6590c17aab5ca5"
+    }
+  },
   "scripts": {
     "check:structure": "python3 scripts/check_extraction.py",
     "test:pages": "bun test tests/pages",

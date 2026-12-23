@@ -1,13 +1,5 @@
 {
   "canonical_digest": "5aa9380ee57698e24537a43f538fe61407c3ca6bbfbeb4677b0ed0d788c66d8b",
-  "destination_support": [
-    {
-      "ecosystem": "bun",
-      "id": "bun:@moritzbrantner/audio-app-ui",
-      "manifest_path": "packages/audio-app-ui/package.json",
-      "publishable": false
-    }
-  ],
   "packages": [
     {
       "automatic_publish_eligible": false,

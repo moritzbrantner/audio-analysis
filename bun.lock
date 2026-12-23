@@ -13,8 +13,8 @@
       "name": "@moritzbrantner/audio-analysis-core-app",
       "version": "0.1.0",
       "dependencies": {
+        "@moritzbrantner/analysis-workbench": "catalog:",
         "@moritzbrantner/audio-analysis-core-wasm": "workspace:*",
-        "@moritzbrantner/audio-app-ui": "workspace:*",
         "@vitejs/plugin-react": "^5.1.2",
         "react": "^19.2.5",
         "react-dom": "^19.2.5",
@@ -37,8 +37,8 @@
       "name": "@moritzbrantner/audio-analysis-fourier-app",
       "version": "0.1.0",
       "dependencies": {
+        "@moritzbrantner/analysis-workbench": "catalog:",
         "@moritzbrantner/audio-analysis-fourier-wasm": "workspace:*",
-        "@moritzbrantner/audio-app-ui": "workspace:*",
         "@vitejs/plugin-react": "^5.1.2",
         "react": "^19.2.5",
         "react-dom": "^19.2.5",
@@ -61,8 +61,8 @@
       "name": "@moritzbrantner/audio-analysis-io-app",
       "version": "0.1.0",
       "dependencies": {
+        "@moritzbrantner/analysis-workbench": "catalog:",
         "@moritzbrantner/audio-analysis-io-wasm": "workspace:*",
-        "@moritzbrantner/audio-app-ui": "workspace:*",
         "@vitejs/plugin-react": "^5.1.2",
         "react": "^19.2.5",
         "react-dom": "^19.2.5",
@@ -85,8 +85,8 @@
       "name": "@moritzbrantner/audio-analysis-pitch-app",
       "version": "0.1.0",
       "dependencies": {
+        "@moritzbrantner/analysis-workbench": "catalog:",
         "@moritzbrantner/audio-analysis-pitch-wasm": "workspace:*",
-        "@moritzbrantner/audio-app-ui": "workspace:*",
         "@vitejs/plugin-react": "^5.1.2",
         "react": "^19.2.5",
         "react-dom": "^19.2.5",
@@ -109,8 +109,8 @@
       "name": "@moritzbrantner/audio-analysis-processing-app",
       "version": "0.1.0",
       "dependencies": {
+        "@moritzbrantner/analysis-workbench": "catalog:",
         "@moritzbrantner/audio-analysis-processing-wasm": "workspace:*",
-        "@moritzbrantner/audio-app-ui": "workspace:*",
         "@vitejs/plugin-react": "^5.1.2",
         "react": "^19.2.5",
         "react-dom": "^19.2.5",
@@ -133,8 +133,8 @@
       "name": "@moritzbrantner/audio-analysis-recognition-app",
       "version": "0.1.0",
       "dependencies": {
+        "@moritzbrantner/analysis-workbench": "catalog:",
         "@moritzbrantner/audio-analysis-recognition-wasm": "workspace:*",
-        "@moritzbrantner/audio-app-ui": "workspace:*",
         "@vitejs/plugin-react": "^5.1.2",
         "react": "^19.2.5",
         "react-dom": "^19.2.5",
@@ -157,8 +157,8 @@
       "name": "@moritzbrantner/audio-analysis-rhythm-app",
       "version": "0.1.0",
       "dependencies": {
+        "@moritzbrantner/analysis-workbench": "catalog:",
         "@moritzbrantner/audio-analysis-rhythm-wasm": "workspace:*",
-        "@moritzbrantner/audio-app-ui": "workspace:*",
         "@vitejs/plugin-react": "^5.1.2",
         "react": "^19.2.5",
         "react-dom": "^19.2.5",
@@ -181,8 +181,8 @@
       "name": "@moritzbrantner/audio-analysis-separation-app",
       "version": "0.1.0",
       "dependencies": {
+        "@moritzbrantner/analysis-workbench": "catalog:",
         "@moritzbrantner/audio-analysis-separation-wasm": "workspace:*",
-        "@moritzbrantner/audio-app-ui": "workspace:*",
         "@vitejs/plugin-react": "^5.1.2",
         "react": "^19.2.5",
         "react-dom": "^19.2.5",
@@ -205,8 +205,8 @@
       "name": "@moritzbrantner/audio-analysis-speakers-app",
       "version": "0.1.0",
       "dependencies": {
+        "@moritzbrantner/analysis-workbench": "catalog:",
         "@moritzbrantner/audio-analysis-speakers-wasm": "workspace:*",
-        "@moritzbrantner/audio-app-ui": "workspace:*",
         "@vitejs/plugin-react": "^5.1.2",
         "react": "^19.2.5",
         "react-dom": "^19.2.5",
@@ -235,8 +235,8 @@
       "name": "@moritzbrantner/audio-analysis-synthesis-app",
       "version": "0.1.0",
       "dependencies": {
+        "@moritzbrantner/analysis-workbench": "catalog:",
         "@moritzbrantner/audio-analysis-synthesis-wasm": "workspace:*",
-        "@moritzbrantner/audio-app-ui": "workspace:*",
         "@vitejs/plugin-react": "^5.1.2",
         "react": "^19.2.5",
         "react-dom": "^19.2.5",
@@ -259,8 +259,8 @@
       "name": "@moritzbrantner/audio-analysis-transcription-app",
       "version": "0.1.0",
       "dependencies": {
+        "@moritzbrantner/analysis-workbench": "catalog:",
         "@moritzbrantner/audio-analysis-transcription-wasm": "workspace:*",
-        "@moritzbrantner/audio-app-ui": "workspace:*",
         "@vitejs/plugin-react": "^5.1.2",
         "react": "^19.2.5",
         "react-dom": "^19.2.5",
@@ -283,26 +283,11 @@
         "typescript": "7.1.2",
       },
     },
-    "packages/audio-app-ui": {
-      "name": "@moritzbrantner/audio-app-ui",
-      "version": "0.1.0",
-      "devDependencies": {
-        "@types/react": "19.3.4",
-        "@types/react-dom": "19.3.0",
-        "react": "19.3.1",
-        "react-dom": "19.3.1",
-        "typescript": "6.0.3",
-      },
-      "peerDependencies": {
-        "react": ">=19.0.0",
-        "react-dom": ">=19.0.0",
-      },
-    },
     "packages/audio-generation-midi-app": {
       "name": "@moritzbrantner/audio-generation-midi-app",
       "version": "0.1.0",
       "dependencies": {
-        "@moritzbrantner/audio-app-ui": "workspace:*",
+        "@moritzbrantner/analysis-workbench": "catalog:",
         "@moritzbrantner/audio-generation-midi-wasm": "workspace:*",
         "@vitejs/plugin-react": "^5.1.2",
         "react": "^19.2.5",
@@ -326,7 +311,7 @@
       "name": "@moritzbrantner/audio-generation-tts-app",
       "version": "0.1.0",
       "dependencies": {
-        "@moritzbrantner/audio-app-ui": "workspace:*",
+        "@moritzbrantner/analysis-workbench": "catalog:",
         "@moritzbrantner/audio-generation-tts-wasm": "workspace:*",
         "@vitejs/plugin-react": "^5.1.2",
         "react": "^19.2.5",
@@ -346,6 +331,9 @@
       "name": "@moritzbrantner/audio-generation-tts-wasm",
       "version": "0.1.0",
     },
+  },
+  "catalog": {
+    "@moritzbrantner/analysis-workbench": "github:moritzbrantner/platform-packages#dd88989d4ca4244c6a7a88e73d6590c17aab5ca5",
   },
   "packages": {
     "@alloc/quick-lru": ["@alloc/quick-lru@5.3.0", "", {}, "sha512-U4+70Pc5ZS9osnCBCE5Jha/ciHM+Yp+CNMNC/7HvYbNRk1Ldd+f7qO65W5qfhu/TCv+/ozljlXXe9Nj8419DMA=="],
@@ -450,6 +438,8 @@
 
     "@jridgewell/trace-mapping": ["@jridgewell/trace-mapping@0.3.31", "", { "dependencies": { "@jridgewell/resolve-uri": "^3.1.0", "@jridgewell/sourcemap-codec": "^1.4.14" } }, "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw=="],
 
+    "@moritzbrantner/analysis-workbench": ["@moritzbrantner/analysis-workbench@github:moritzbrantner/platform-packages#dd88989", { "peerDependencies": { "react": "^19.0.0" } }, "moritzbrantner-platform-packages-dd88989", "sha512-NFlqcZU6AgsnWRKaoFfJ1VGnRuKDRW8BFS6FG6ymLpM8/mZmBSWnRq1lEcX0K+IBkWmmb2rWSQpV0aY69PMIvg=="],
+
     "@moritzbrantner/audio-analysis-core-app": ["@moritzbrantner/audio-analysis-core-app@workspace:packages/audio-analysis-core-app"],
 
     "@moritzbrantner/audio-analysis-core-wasm": ["@moritzbrantner/audio-analysis-core-wasm@workspace:packages/audio-analysis-core-wasm"],
@@ -493,8 +483,6 @@
     "@moritzbrantner/audio-analysis-transcription-app": ["@moritzbrantner/audio-analysis-transcription-app@workspace:packages/audio-analysis-transcription-app"],
 
     "@moritzbrantner/audio-analysis-transcription-wasm": ["@moritzbrantner/audio-analysis-transcription-wasm@workspace:packages/audio-analysis-transcription-wasm"],
-
-    "@moritzbrantner/audio-app-ui": ["@moritzbrantner/audio-app-ui@workspace:packages/audio-app-ui"],
 
     "@moritzbrantner/audio-generation-midi-app": ["@moritzbrantner/audio-generation-midi-app@workspace:packages/audio-generation-midi-app"],
 

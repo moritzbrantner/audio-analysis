@@ -27,7 +27,6 @@ generated_path_globs = [
   "node_modules/**",
   "packages/*/node_modules/**",
   "packages/*-app/dist/**",
-  "packages/audio-app-ui/dist/**",
   "packages/*-wasm/pkg/**",
 ]
 selection_fallback_ids = []

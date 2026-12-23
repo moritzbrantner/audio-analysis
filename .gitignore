@@ -23,7 +23,6 @@ packages/*/coverage/
 packages/*/playwright-report/
 packages/*/test-results/
 packages/*-app/dist/
-packages/audio-app-ui/dist/
 packages/*-wasm/pkg/
 prototypes/web/*/.vite/
 prototypes/web/*/coverage/

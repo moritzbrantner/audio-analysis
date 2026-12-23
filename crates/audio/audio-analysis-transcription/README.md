@@ -83,7 +83,12 @@ against Python `silero-vad` 6.2.1 `get_speech_timestamps` with the same model
 
 Native Whisper tries model timestamp tokens automatically when the tokenizer
 defines Whisper timestamp metadata. If timestamp decoding does not produce
-bounded text segments, it falls back to chunk/window segment timing. Native
+bounded text segments, it falls back to chunk/window segment timing. When the
+audio of a window stops inside an utterance, Whisper does not transcribe that
+utterance and ends with its start timestamp. Decoding then continues from that
+timestamp, as in OpenAI Whisper's long-form transcription, so a speech chunk is
+transcribed to its end; the `resumedWindowTails` diagnostic counts these
+continuations. A tail shorter than 0.5 s is not decoded on its own. Native
 Whisper segment times are emitted as global transcript times. Timestamp-token
 segments also include approximate projected word timings based on
 character-weighted distribution inside each segment. wav2vec2/CTC alignment

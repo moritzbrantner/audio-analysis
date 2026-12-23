@@ -33,15 +33,56 @@ fn decode_timestamp_window_with_spec(
     token_ids: &[u32],
     spec: &WhisperTimestampSpec,
 ) -> Result<Option<WhisperDecodedWindow>> {
+    let read = read_timestamp_tokens(tokenizer, token_ids, spec)?;
+    if read.unclosed_text || !read.saw_timestamp {
+        return Ok(None);
+    }
+    let text = read
+        .segments
+        .iter()
+        .map(|segment| segment.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(Some(WhisperDecodedWindow {
+        text,
+        segments: read.segments,
+    }))
+}
+
+/// What a timestamp-token stream closed and where it stopped.
+struct TimestampTokenRead {
+    /// The segments a start and an end timestamp bound.
+    segments: Vec<WhisperDecodedSegment>,
+    saw_timestamp: bool,
+    /// Text follows the last closed segment and no timestamp ends it.
+    unclosed_text: bool,
+    /// Start of a segment the stream opened and did not close.
+    open_segment_start: Option<f64>,
+    /// Number of leading tokens up to the end timestamp of the last closed segment.
+    closed_token_count: usize,
+}
+
+fn read_timestamp_tokens(
+    tokenizer: &Tokenizer,
+    token_ids: &[u32],
+    spec: &WhisperTimestampSpec,
+) -> Result<TimestampTokenRead> {
     let mut segments = Vec::new();
     let mut pending_text_tokens = Vec::new();
     let mut segment_start = None;
     let mut previous_timestamp = None;
     let mut saw_timestamp = false;
+    let mut segment_open = false;
+    let mut closed_token_count = 0;
 
-    for token_id in token_ids {
+    for (index, token_id) in token_ids.iter().enumerate() {
         if let Some(seconds) = timestamp_seconds(*token_id, spec) {
             saw_timestamp = true;
+            // A timestamp after text ends that text's segment; any other timestamp starts one.
+            segment_open = pending_text_tokens.is_empty();
+            if !segment_open {
+                closed_token_count = index + 1;
+            }
             if let Some(previous) = previous_timestamp {
                 if seconds < previous {
                     return Err(model_output_mismatch(format!(
@@ -75,19 +116,51 @@ fn decode_timestamp_window_with_spec(
         }
     }
 
-    if !pending_text_tokens.is_empty() {
-        return Ok(None);
-    }
-    if !saw_timestamp {
-        return Ok(None);
-    }
+    let unclosed_text = !pending_text_tokens.is_empty();
+    Ok(TimestampTokenRead {
+        segments,
+        saw_timestamp,
+        unclosed_text,
+        open_segment_start: (segment_open || unclosed_text)
+            .then_some(segment_start)
+            .flatten(),
+        closed_token_count,
+    })
+}
 
-    let text = segments
-        .iter()
-        .map(|segment| segment.text.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
-    Ok(Some(WhisperDecodedWindow { text, segments }))
+/// The part of a window a timestamp decode did not transcribe.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct WhisperUnreadTail {
+    /// Where the unread audio starts, in seconds from the window start.
+    pub(super) start_seconds: f64,
+    /// The segments the decode closed before it.
+    pub(super) segments: Vec<WhisperDecodedSegment>,
+    /// Number of leading tokens that belong to those segments.
+    pub(super) closed_token_count: usize,
+}
+
+/// The audio a timestamp decode asks to be decoded separately.
+///
+/// When a window's audio stops inside an utterance, Whisper does not transcribe that utterance:
+/// it emits the utterance's start timestamp and ends there (`… text<|27.20|><|27.20|>`), and the
+/// next window is expected to start at that time, as in OpenAI Whisper's `transcribe`. Text after
+/// the last closed segment that no timestamp ends is treated the same way. A stream that ends
+/// with the end timestamp of its last segment has no unread tail.
+pub(super) fn unread_tail(
+    tokenizer: &Tokenizer,
+    token_ids: &[u32],
+) -> Result<Option<WhisperUnreadTail>> {
+    let Some(spec) = optional_whisper_timestamp_spec(tokenizer)? else {
+        return Ok(None);
+    };
+    let read = read_timestamp_tokens(tokenizer, token_ids, &spec)?;
+    Ok(read
+        .open_segment_start
+        .map(|start_seconds| WhisperUnreadTail {
+            start_seconds,
+            segments: read.segments,
+            closed_token_count: read.closed_token_count,
+        }))
 }
 
 pub(super) fn whisper_timestamp_spec(tokenizer: &Tokenizer) -> Result<WhisperTimestampSpec> {

@@ -6,11 +6,13 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: write
 
 jobs:
   score-history:
     permissions:
+      actions: read
       contents: write
     uses: moritzbrantner/reusable-workflows/.github/workflows/coding-tooling-score-history.yml@db09812c4c69770813646e205b012fd21e11a4f6
     with:

@@ -75,7 +75,7 @@
     "crates/audio/audio-generation-tts": "keeps unavailable Reference Voice Prompt ASR fallback as an explicit destination setup requirement",
     "crates/bindings/audio-analysis-pitch-wasm": "adds the destination-owned typed whole-song PCM key-analysis bridge while delegating dominant and local key decisions to the existing Rust pitch analyzer",
     "crates/bindings/audio-analysis-rhythm-wasm": "adds the destination-owned typed whole-song PCM bridge while delegating analysis semantics to the existing Rust rhythm surface",
-    "packages/*-app": "retargeted to private destination-owned @moritzbrantner/audio-app-ui",
+    "packages/*-app": "retargeted to the shared @moritzbrantner/analysis-workbench from platform-packages",
     "packages/audio-analysis-core-wasm": "destination policy makes the active Native WhisperX source-closure WASM package private until an independent npm consumer justifies publication",
     "packages/audio-analysis-fourier-wasm": "destination policy makes the active Native WhisperX source-closure WASM package private until an independent npm consumer justifies publication",
     "packages/audio-analysis-io-wasm": "destination policy makes the active Native WhisperX source-closure WASM package private until an independent npm consumer justifies publication",

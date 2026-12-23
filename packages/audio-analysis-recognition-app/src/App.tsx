@@ -1,4 +1,4 @@
-import { PackageSurfaceWorkbench, type PackageAppConfig } from "@moritzbrantner/audio-app-ui/package-surface";
+import { PackageSurfaceWorkbench, type PackageAppConfig } from "@moritzbrantner/analysis-workbench";
 import * as wasm from "@moritzbrantner/audio-analysis-recognition-wasm";
 
 const packageAppConfig: PackageAppConfig = {

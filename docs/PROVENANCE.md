@@ -20,8 +20,8 @@ the source ownership manifest and extraction commit.
 
 Adapted trees are recorded by `docs/repository-split/copy-adaptations.json`.
 All other inventory trees must remain byte-identical to the source. Root
-manifests, locks, documentation, CI, Harness metadata, validators, and
-`packages/audio-app-ui` are destination-authored support. Copied code keeps its
+manifests, locks, documentation, CI, Harness metadata and validators are
+destination-authored support. Copied code keeps its
 focused source layout under `crates/audio/`, `crates/bindings/`, and `packages/`.
 Generated `dist/` and WASM `pkg/` artifacts are ignored.
 
@@ -29,18 +29,12 @@ The source `Cargo.lock` was deliberately not retained because it identifies
 `moenarch-audio-contracts` as a monolith-local path package. The destination
 `Cargo.lock` is generated from the now-released exact registry contracts.
 
-## Focused app UI boundary
+## App UI
 
-`packages/audio-app-ui` derives from the extraction commit's package-surface
-workbench and shared primitive seam. The 13 app packages were retargeted from
-the unpublished broad UI workspace package to this private, destination-owned
-focused adapter. This removes the visual-analysis UI edge while preserving the
-adapters' package-surface contract.
-
-The private adapter is not publishable under this extraction. Any app-adapter
-release requires a separate decision covering whether to publish or bundle it,
-plus an isolated consumer check; this does not authorize UI publication from
-this repository.
+The 13 app packages use `@moritzbrantner/analysis-workbench`, the operation
+workbench that `platform-packages` owns for all analysis repositories. It is
+pinned to one distribution commit in the `catalog` of the root `package.json`.
+The copy this repository received in the extraction was removed.
 
 No package publication, tag, release, consumer migration, source deletion, or
 source relocation is authorized by this extraction.

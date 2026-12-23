@@ -245,7 +245,6 @@ def main() -> int:
     actual_bun = sorted(
         path.relative_to(ROOT).as_posix()
         for path in (ROOT / "packages").glob("*/package.json")
-        if path.parent.name != "audio-app-ui"
     )
     expected_bun = sorted(record["manifest_path"] for record in bun_records)
     if actual_bun != expected_bun:
@@ -283,7 +282,7 @@ def main() -> int:
                 if relative not in cargo_manifest_set:
                     errors.append(f"path dependency {name} targets non-owned manifest {relative}")
 
-    local_bun_names = {record["current_package_name"] for record in bun_records} | {"@moritzbrantner/audio-app-ui"}
+    local_bun_names = {record["current_package_name"] for record in bun_records}
     for manifest_path in [ROOT / record["manifest_path"] for record in bun_records]:
         manifest = load_json(manifest_path)
         for section in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):

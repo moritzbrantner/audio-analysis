@@ -198,37 +198,9 @@ fn resolve_cached_whisper_model(
     model_id: &str,
     model_dir: Option<&Path>,
 ) -> Option<WhisperBundlePaths> {
-    let mut roots = Vec::new();
-    if let Some(model_dir) = model_dir {
-        roots.push(model_dir.to_path_buf());
-    } else if let Some(home) = std::env::var_os("HF_HOME") {
-        roots.push(PathBuf::from(home).join("hub"));
-    } else if let Some(home) = std::env::var_os("HOME") {
-        roots.push(PathBuf::from(home).join(".cache/huggingface/hub"));
-    }
-    for root in roots {
-        for candidate in whisper_cache_candidates(&root, model_id) {
-            if let Ok(paths) = resolve_whisper_bundle_paths(&candidate) {
-                return Some(paths);
-            }
-        }
-    }
-    None
-}
-
-#[cfg(feature = "model-bundles")]
-fn whisper_cache_candidates(root: &Path, model_id: &str) -> Vec<PathBuf> {
-    let mut candidates = vec![root.to_path_buf(), root.join(model_id.replace('/', "--"))];
-    let hf_repo_dir = root.join(format!("models--{}", model_id.replace('/', "--")));
-    if let Ok(snapshot) = std::fs::read_to_string(hf_repo_dir.join("refs/main")) {
-        candidates.push(hf_repo_dir.join("snapshots").join(snapshot.trim()));
-    }
-    if let Ok(entries) = std::fs::read_dir(hf_repo_dir.join("snapshots")) {
-        for entry in entries.flatten() {
-            candidates.push(entry.path());
-        }
-    }
-    candidates
+    crate::model_cache::model_dir_candidates(model_dir, model_id)
+        .into_iter()
+        .find_map(|candidate| resolve_whisper_bundle_paths(&candidate).ok())
 }
 
 #[cfg(feature = "model-bundles")]

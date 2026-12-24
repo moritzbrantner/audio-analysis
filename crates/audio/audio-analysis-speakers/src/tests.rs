@@ -13,10 +13,11 @@ use audio_contracts::{DetectError, Result};
 
 use super::*;
 #[cfg(feature = "onnx")]
-use crate::embedding::{
+use crate::log_mel::speaker_logmel_features;
+#[cfg(feature = "onnx")]
+use crate::onnx_embedding::{
     format_onnx_dimensions, onnx_speaker_input_kind, resolve_onnx_speaker_model_path,
-    select_onnx_speaker_input, select_onnx_speaker_output, speaker_logmel_features,
-    OnnxSpeakerInputKind, SelectedOnnxIo,
+    select_onnx_speaker_input, select_onnx_speaker_output, OnnxSpeakerInputKind, SelectedOnnxIo,
 };
 use crate::request::merge_speaker_predictions;
 

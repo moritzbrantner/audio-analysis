@@ -607,11 +607,11 @@ mod tests {
 
     #[cfg(all(feature = "candle", feature = "cuda", feature = "external-tests"))]
     #[test]
-    #[ignore = "requires CUDA-capable host, F5_TTS_BUNDLE, and VOCOS_BUNDLE; run with `cargo test -p moenarch-audio-generation-tts --features candle,cuda,external-tests native_f5_vocos_cuda_preferred_synthesis_smoke_when_requested -- --ignored`"]
+    #[ignore = "requires CUDA-capable host, F5_BUNDLE, and VOCOS_BUNDLE; run with `cargo test -p moenarch-audio-generation-tts --features candle,cuda,external-tests native_f5_vocos_cuda_preferred_synthesis_smoke_when_requested -- --ignored`"]
     fn native_f5_vocos_cuda_preferred_synthesis_smoke_when_requested() {
-        let f5_bundle = std::env::var_os("F5_TTS_BUNDLE")
+        let f5_bundle = std::env::var_os("F5_BUNDLE")
             .map(PathBuf::from)
-            .expect("set F5_TTS_BUNDLE to a local compatible F5 bundle");
+            .expect("set F5_BUNDLE to a local compatible F5 bundle");
         let vocos_bundle = std::env::var_os("VOCOS_BUNDLE")
             .map(PathBuf::from)
             .expect("set VOCOS_BUNDLE to a local compatible Vocos bundle");
@@ -632,8 +632,7 @@ mod tests {
             provider: SpeechSynthesisProviderSelection {
                 provider_id: "f5".to_string(),
                 model_id: Some(
-                    std::env::var("F5_TTS_MODEL_ID")
-                        .unwrap_or_else(|_| "f5-tts-v1-base".to_string()),
+                    std::env::var("F5_MODEL_ID").unwrap_or_else(|_| "f5-tts-v1-base".to_string()),
                 ),
                 native: true,
                 device: NativeTtsDevicePreference::Auto,

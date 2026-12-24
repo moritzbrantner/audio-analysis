@@ -750,15 +750,14 @@ mod tests {
 
     #[cfg(all(feature = "candle", feature = "external-tests"))]
     #[test]
-    #[ignore = "requires F5_TTS_BUNDLE pointing at a local compatible F5 bundle"]
+    #[ignore = "requires F5_BUNDLE pointing at a local compatible F5 bundle"]
     fn f5_native_smoke_when_requested() {
-        let bundle = std::env::var_os("F5_TTS_BUNDLE")
+        let bundle = std::env::var_os("F5_BUNDLE")
             .map(PathBuf::from)
-            .expect("set F5_TTS_BUNDLE to a local compatible F5 bundle");
+            .expect("set F5_BUNDLE to a local compatible F5 bundle");
         let request = NativeF5MelDiagnosticRequest {
             text: "native f5 smoke".to_string(),
-            model_id: std::env::var("F5_TTS_MODEL_ID")
-                .unwrap_or_else(|_| "f5-tts-v1-base".to_string()),
+            model_id: std::env::var("F5_MODEL_ID").unwrap_or_else(|_| "f5-tts-v1-base".to_string()),
             bundle_path: Some(bundle),
             device: NativeTtsDevicePreference::Cpu,
             options: SpeechSynthesisOptions {

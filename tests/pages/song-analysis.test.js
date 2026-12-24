@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { WHOLE_TRACK_MAX_SECONDS, prepareWholeTrackSamples } from "../../site/whole-track-analysis.js";
 
 const htmlUrl = new URL("../../site/song-analysis.html", import.meta.url);
 const sourceUrl = new URL("../../site/song-analysis.js", import.meta.url);
@@ -35,10 +36,10 @@ describe("whole-song analysis page", () => {
   });
 
   test("runs the bounded whole song through typed rhythm and key PCM bridges", () => {
-    expect(source).toContain("const MAX_TRACK_SECONDS = 15 * 60;");
-    expect(source).toContain("audioBuffer.duration > MAX_TRACK_SECONDS");
-    expect(source).toContain("mixAndResample(audioBuffer, analysisRate)");
-    expect(source).toContain("new Float32Array(outputLength)");
+    expect(WHOLE_TRACK_MAX_SECONDS).toBe(15 * 60);
+    expect(source).toContain("audioBuffer.duration > WHOLE_TRACK_MAX_SECONDS");
+    expect(source).toContain("prepareWholeTrackSamples(channels, audioBuffer.sampleRate, analysisRate)");
+    expect(prepareWholeTrackSamples([[0, 1]], 2).samples).toBeInstanceOf(Float32Array);
     expect(source).toContain("analyzer.analyzeTrack(samples, analysisRate, {");
     expect(source).toContain("keyAnalyzer.analyzeTrackKey(samples, analysisRate, {");
     expect(source).toContain("timeOffsetSeconds: 0");

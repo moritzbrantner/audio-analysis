@@ -1,7 +1,14 @@
+import { clamp, errorMessage, fileStem, finiteNumber, formatDuration, formatPercent } from "./format.js";
 import { buildFrequencyOverview, drawFrequencyOverview } from "./frequency-overview.js";
+import { downloadJson, prepareSizedCanvas, reducedMotion } from "./page-support.js";
+import {
+  WHOLE_TRACK_MAX_SECONDS,
+  WHOLE_TRACK_RATE,
+  loadPitchAnalyzer,
+  loadRhythmAnalyzer,
+  prepareWholeTrackSamples,
+} from "./whole-track-analysis.js";
 
-const MAX_TRACK_SECONDS = 15 * 60;
-const RHYTHM_RATE = 16_000;
 const RHYTHM_FFT_SIZE = 1024;
 const RHYTHM_HOP_SIZE = 128;
 const KEY_FFT_SIZE = 4096;
@@ -19,8 +26,6 @@ const state = {
   currentObjectUrl: null,
   generation: 0,
   analyzing: false,
-  analyzerPromise: null,
-  keyAnalyzerPromise: null,
   timelineHoverTime: null,
   playbackAnimationFrame: null,
 };
@@ -132,9 +137,9 @@ async function analyzeSongFile(file) {
     if (!audioBuffer.length || !audioBuffer.numberOfChannels) {
       throw new Error("The decoded audio buffer is empty.");
     }
-    if (audioBuffer.duration > MAX_TRACK_SECONDS + 0.001) {
+    if (audioBuffer.duration > WHOLE_TRACK_MAX_SECONDS + 0.001) {
       throw new Error(
-        `Whole-song analysis currently supports songs up to ${MAX_TRACK_SECONDS / 60} minutes. This file is ${formatDuration(audioBuffer.duration)}.`,
+        `Whole-song analysis currently supports songs up to ${WHOLE_TRACK_MAX_SECONDS / 60} minutes. This file is ${formatDuration(audioBuffer.duration, 3)}.`,
       );
     }
 
@@ -142,13 +147,14 @@ async function analyzeSongFile(file) {
     state.timelineHoverTime = null;
     replacePlayerSource(file);
 
-    const analysisRate = Math.min(audioBuffer.sampleRate, RHYTHM_RATE);
+    const analysisRate = Math.min(audioBuffer.sampleRate, WHOLE_TRACK_RATE);
     setStatus(
       true,
       "Preparing whole-track samples…",
-      `Mixing channels and resampling the complete ${formatDuration(audioBuffer.duration)} track to ${Math.round(analysisRate / 1000)} kHz.`,
+      `Mixing channels and resampling the complete ${formatDuration(audioBuffer.duration, 3)} track to ${Math.round(analysisRate / 1000)} kHz.`,
     );
-    const samples = mixAndResample(audioBuffer, analysisRate);
+    const channels = Array.from({ length: audioBuffer.numberOfChannels }, (_, index) => audioBuffer.getChannelData(index));
+    const { samples } = prepareWholeTrackSamples(channels, audioBuffer.sampleRate, analysisRate);
     state.frequencyOverview = buildFrequencyOverview(samples, analysisRate, OVERVIEW_BIN_COUNT);
     if (!isCurrent(generation)) return;
 
@@ -158,7 +164,7 @@ async function analyzeSongFile(file) {
       "Running the Rust/WASM whole-track rhythm and musical-key analyzers locally in this browser.",
     );
     const analyzer = await loadRhythmAnalyzer();
-    const keyAnalyzer = await loadKeyAnalyzer();
+    const keyAnalyzer = await loadPitchAnalyzer();
     if (!isCurrent(generation)) return;
 
     const value = await analyzer.analyzeTrack(samples, analysisRate, {
@@ -243,53 +249,6 @@ async function decodeAudioFile(file) {
   } finally {
     await context.close();
   }
-}
-
-function mixAndResample(buffer, targetRate) {
-  const sourceRate = buffer.sampleRate;
-  const scale = sourceRate / targetRate;
-  const outputLength = Math.max(1, Math.floor(buffer.length / scale));
-  const channels = Array.from({ length: buffer.numberOfChannels }, (_, index) => buffer.getChannelData(index));
-  const output = new Float32Array(outputLength);
-
-  for (let outputIndex = 0; outputIndex < outputLength; outputIndex += 1) {
-    const start = outputIndex * scale;
-    const end = Math.min(buffer.length, (outputIndex + 1) * scale);
-    const first = Math.floor(start);
-    const last = Math.min(buffer.length, Math.ceil(end));
-    let weightedSum = 0;
-    let weight = 0;
-
-    for (let sourceIndex = first; sourceIndex < last; sourceIndex += 1) {
-      const overlap = Math.min(end, sourceIndex + 1) - Math.max(start, sourceIndex);
-      if (overlap <= 0) continue;
-      let mono = 0;
-      for (const channel of channels) mono += channel[sourceIndex] ?? 0;
-      mono /= channels.length;
-      weightedSum += mono * overlap;
-      weight += overlap;
-    }
-
-    output[outputIndex] = weight > 0 ? weightedSum / weight : 0;
-  }
-
-  return output;
-}
-
-function loadRhythmAnalyzer() {
-  state.analyzerPromise ??= import("./wasm/audio-analysis-rhythm/index.js").then(async (module) => {
-    await module.init();
-    return module;
-  });
-  return state.analyzerPromise;
-}
-
-function loadKeyAnalyzer() {
-  state.keyAnalyzerPromise ??= import("./wasm/audio-analysis-pitch/index.js").then(async (module) => {
-    await module.init();
-    return module;
-  });
-  return state.keyAnalyzerPromise;
 }
 
 function renderSongAnalysis(analysis) {
@@ -395,7 +354,7 @@ function renderSections(sections) {
     const label = section.label ?? `section-${section.index ?? "?"}`;
     title.textContent = section.identity ? `${section.identity} · ${label}` : label;
     const range = document.createElement("span");
-    range.textContent = ` ${section.start ?? formatDuration(section.startSeconds)} → ${section.end ?? formatDuration(section.endSeconds)}`;
+    range.textContent = ` ${section.start ?? formatDuration(section.startSeconds, 3)} → ${section.end ?? formatDuration(section.endSeconds, 3)}`;
     item.append(title, range);
     list.append(item);
   }
@@ -404,7 +363,7 @@ function renderSections(sections) {
 
 function drawSongTimeline() {
   if (!state.audioBuffer || !state.analysis) return;
-  const { context, width, height } = prepareTimelineCanvas(elements.timeline);
+  const { context, width, height } = prepareSizedCanvas(elements.timeline, 320, 160);
   const duration = state.audioBuffer.duration;
   context.clearRect(0, 0, width, height);
   context.fillStyle = "#111a1f";
@@ -513,22 +472,6 @@ function drawTimelineCursor(context, width, height, duration, time, color) {
   context.moveTo(x, 0);
   context.lineTo(x, height);
   context.stroke();
-}
-
-function prepareTimelineCanvas(canvas) {
-  const dpr = Math.max(1, window.devicePixelRatio || 1);
-  const rect = canvas.getBoundingClientRect();
-  const width = Math.max(320, Math.floor(rect.width));
-  const height = Math.max(160, Math.floor(rect.height));
-  const backingWidth = Math.max(1, Math.round(width * dpr));
-  const backingHeight = Math.max(1, Math.round(height * dpr));
-  if (canvas.width !== backingWidth || canvas.height !== backingHeight) {
-    canvas.width = backingWidth;
-    canvas.height = backingHeight;
-  }
-  const context = canvas.getContext("2d");
-  context.setTransform(backingWidth / width, 0, 0, backingHeight / height, 0, 0);
-  return { context, width, height };
 }
 
 function timelineTimeFromEvent(event) {
@@ -669,7 +612,7 @@ function updateTimelineReadout(time, playbackOnly = false) {
 }
 
 function timelineContextText(time) {
-  const pieces = [formatDuration(time)];
+  const pieces = [formatDuration(time, 3)];
   const section = sectionAtTime(time);
   if (section) {
     const identity = typeof section.identity === "string" ? `${section.identity} · ` : "";
@@ -689,7 +632,7 @@ function timelineContextText(time) {
   const beat = nearestBeat(time);
   if (beat) {
     const beatIndex = Number.isInteger(beat.index) ? `beat ${beat.index}` : "nearest beat";
-    const timestamp = typeof beat.timestamp === "string" ? beat.timestamp : formatDuration(beat.timestampSeconds);
+    const timestamp = typeof beat.timestamp === "string" ? beat.timestamp : formatDuration(beat.timestampSeconds, 3);
     const localBpm = finiteNumber(beat.localBpm);
     pieces.push(
       `${beatIndex}${beat.downbeat === true ? " · downbeat" : ""} at ${timestamp}${localBpm === null ? "" : ` · ${localBpm.toFixed(1)} local BPM`}`,
@@ -729,15 +672,7 @@ function replacePlayerSource(file) {
 
 function downloadSongAnalysis() {
   if (!state.analysis) return;
-  const blob = new Blob([`${JSON.stringify(state.analysis, null, 2)}\n`], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = `${fileStem(state.analysis.source.name)}.song-analysis.json`;
-  document.body.append(anchor);
-  anchor.click();
-  anchor.remove();
-  URL.revokeObjectURL(url);
+  downloadJson(state.analysis, `${fileStem(state.analysis.source.name, "song")}.song-analysis.json`);
 }
 
 function resetSongAnalysis() {
@@ -791,38 +726,4 @@ function clearError() {
 
 function isCurrent(generation) {
   return generation === state.generation;
-}
-
-function finiteNumber(value) {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function clamp(value, min, max) {
-  return Math.min(max, Math.max(min, value));
-}
-
-function formatPercent(value) {
-  return Number.isFinite(value) ? `${value.toFixed(value < 1 ? 3 : 1)}%` : "—";
-}
-
-function formatDuration(seconds) {
-  if (!Number.isFinite(seconds)) return "—";
-  const total = Math.max(0, seconds);
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  const remaining = total % 60;
-  if (hours) return `${hours}:${String(minutes).padStart(2, "0")}:${remaining.toFixed(3).padStart(6, "0")}`;
-  return `${minutes}:${remaining.toFixed(3).padStart(6, "0")}`;
-}
-
-function errorMessage(error) {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function reducedMotion() {
-  return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
-}
-
-function fileStem(name) {
-  return name.replace(/\.[^.]+$/, "") || "song";
 }

@@ -1,6 +1,6 @@
 //! Crate error constructors.
 
-use crate::*;
+use media_core::DetectError;
 
 pub(crate) fn setup_error(message: impl Into<String>) -> DetectError {
     DetectError::InvalidArgument(format!("setup_error: {}", message.into()))

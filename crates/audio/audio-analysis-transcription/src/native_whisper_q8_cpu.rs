@@ -95,7 +95,7 @@ impl Q8Matrix {
         }
         let mut scales = Vec::with_capacity(expected_blocks);
         let mut values = Vec::with_capacity(expected_blocks);
-        for bytes in data.chunks_exact(Q8_BLOCK_BYTES) {
+        for bytes in data.as_chunks::<Q8_BLOCK_BYTES>().0 {
             scales.push(f16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]])).to_f32());
             let mut block = [0_i8; Q8_BLOCK_SIZE];
             for (output, input) in block.iter_mut().zip(&bytes[2..]) {

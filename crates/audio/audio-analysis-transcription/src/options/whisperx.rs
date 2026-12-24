@@ -1,6 +1,10 @@
 //! External WhisperX command options.
 
-use crate::*;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{AlignmentInterpolationMethod, TranscriptionTask};
 
 /// Options for the external WhisperX command provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

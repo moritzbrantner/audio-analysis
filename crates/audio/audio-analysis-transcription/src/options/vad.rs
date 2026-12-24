@@ -1,6 +1,8 @@
 //! VAD options used before ASR chunking.
 
-use crate::*;
+use serde::{Deserialize, Serialize};
+
+use crate::VadOptions;
 
 /// VAD options used before ASR chunking.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

@@ -64,7 +64,7 @@ export function prepareWholeTrackSamples(channels, sourceRate, targetRate = Math
 // the decoded buffer, because resampling floors the sample count.
 export async function analyzeWholeTrack(samples, sampleRate) {
   const analyzedDurationSeconds = samples.length / sampleRate;
-  const [rhythm, pitch] = await Promise.all([loadRhythm(), loadPitch()]);
+  const [rhythm, pitch] = await Promise.all([loadRhythmAnalyzer(), loadPitchAnalyzer()]);
   const song = await rhythm.analyzeTrack(samples, sampleRate, RHYTHM_OPTIONS);
   if (!song || typeof song !== "object") {
     throw new Error("The rhythm analyzer returned no whole-track result.");
@@ -97,7 +97,7 @@ export function keyBarBoundaries(downbeats, duration) {
   return unique;
 }
 
-function loadRhythm() {
+export function loadRhythmAnalyzer() {
   rhythmModulePromise ??= import("./wasm/audio-analysis-rhythm/index.js").then(async (module) => {
     await module.init();
     return module;
@@ -105,7 +105,7 @@ function loadRhythm() {
   return rhythmModulePromise;
 }
 
-function loadPitch() {
+export function loadPitchAnalyzer() {
   pitchModulePromise ??= import("./wasm/audio-analysis-pitch/index.js").then(async (module) => {
     await module.init();
     return module;

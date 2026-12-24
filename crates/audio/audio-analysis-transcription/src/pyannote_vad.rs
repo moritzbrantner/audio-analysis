@@ -1,0 +1,1420 @@
+//! Pyannote voice activity detection: bundle checks, ONNX frames and binarization.
+
+#[cfg(feature = "pyannote-vad")]
+use std::collections::BTreeMap;
+#[cfg(feature = "pyannote-vad")]
+use std::fs;
+#[cfg(feature = "pyannote-vad")]
+use std::path::Path;
+use std::path::PathBuf;
+
+use media_core::{DetectError, Result};
+#[cfg(feature = "pyannote-vad")]
+use runtime_onnx::OnnxRunner;
+#[cfg(feature = "pyannote-vad")]
+use serde::Deserialize;
+#[cfg(feature = "pyannote-vad")]
+use sha2::{Digest, Sha256};
+
+#[cfg(any(feature = "pyannote-vad", test))]
+use crate::SpeechSpan;
+use crate::{SpeakerAudio, VadOptions, VadResponse, VoiceActivityDetector};
+
+#[cfg_attr(not(feature = "pyannote-vad"), allow(dead_code))]
+const PYANNOTE_SAMPLE_RATE: u32 = 16_000;
+#[cfg(feature = "pyannote-vad")]
+const PYANNOTE_DEFAULT_WINDOW_SECONDS: f64 = 10.0;
+#[cfg(feature = "pyannote-vad")]
+const PYANNOTE_DEFAULT_STEP_RATIO: f64 = 0.1;
+// Pinned pyannote/segmentation-3.0 receptive field. The converted 10-second
+// model emits 589 frames with the same placement used by pyannote.audio.
+#[cfg(feature = "pyannote-vad")]
+const PYANNOTE_SEGMENTATION_FRAME_DURATION_SECONDS: f64 = 0.061_937_5;
+#[cfg(feature = "pyannote-vad")]
+const PYANNOTE_SEGMENTATION_FRAME_STEP_SECONDS: f64 = 0.016_875;
+
+#[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "pyannote-vad"), allow(dead_code))]
+pub struct PyannoteVadOptions {
+    pub model_path: PathBuf,
+    pub input_name: Option<String>,
+    pub output_name: Option<String>,
+    pub onset: f32,
+    pub offset: f32,
+    pub chunk_size: f64,
+}
+
+/// Offline inspection result for a pyannote VAD bundle.
+///
+/// The report is produced from local files only. It validates the provider's
+/// manifest, checksums, and ONNX tensor contract without starting inference or
+/// loading model weights into an ONNX runtime session.
+#[cfg(feature = "pyannote-vad")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PyannoteVadBundleReport {
+    pub model_path: PathBuf,
+    pub manifest_path: PathBuf,
+    pub input_name: String,
+    pub output_name: Option<String>,
+    pub window_samples: usize,
+    pub supported_model_ids: Vec<String>,
+}
+
+#[cfg(any(feature = "pyannote-vad", test))]
+#[derive(Debug, Clone, Copy)]
+struct PyannoteVadFrame {
+    start_seconds: f64,
+    end_seconds: f64,
+    score: f32,
+}
+
+#[cfg(any(feature = "pyannote-vad", test))]
+struct PyannoteFrameBatch {
+    frames: Vec<PyannoteVadFrame>,
+    windows: usize,
+}
+
+#[cfg(any(feature = "pyannote-vad", test))]
+trait PyannoteFrameRunner {
+    fn speech_frames(&mut self, samples: &[f32], sample_rate: u32) -> Result<PyannoteFrameBatch>;
+}
+
+#[cfg(any(feature = "pyannote-vad", test))]
+pub struct PyannoteVadTranscriptionProvider {
+    onset: f32,
+    offset: f32,
+    chunk_size: f64,
+    runner: Box<dyn PyannoteFrameRunner + Send>,
+    diagnostics: Vec<String>,
+}
+
+#[cfg(any(feature = "pyannote-vad", test))]
+impl PyannoteVadTranscriptionProvider {
+    fn new_for_runner(
+        onset: f32,
+        offset: f32,
+        chunk_size: f64,
+        runner: Box<dyn PyannoteFrameRunner + Send>,
+        diagnostics: Vec<String>,
+    ) -> Self {
+        Self {
+            onset,
+            offset,
+            chunk_size,
+            runner,
+            diagnostics,
+        }
+    }
+
+    #[cfg(feature = "pyannote-vad")]
+    pub fn from_options(options: PyannoteVadOptions, diagnostics: Vec<String>) -> Result<Self> {
+        let onset = options.onset;
+        let offset = options.offset;
+        let chunk_size = options.chunk_size;
+        let runner = OnnxPyannoteRunner::from_options(options)?;
+        Ok(Self::new_for_runner(
+            onset,
+            offset,
+            chunk_size,
+            Box::new(runner),
+            diagnostics,
+        ))
+    }
+}
+
+#[cfg(any(feature = "pyannote-vad", test))]
+impl VoiceActivityDetector for PyannoteVadTranscriptionProvider {
+    fn provider_id(&self) -> &str {
+        "pyannote-vad"
+    }
+
+    fn detect_speech(
+        &mut self,
+        audio: &SpeakerAudio<'_>,
+        _options: &VadOptions,
+    ) -> Result<VadResponse> {
+        if audio.sample_rate() != PYANNOTE_SAMPLE_RATE || audio.channels() != 1 {
+            return Err(DetectError::InvalidArgument(format!(
+                "pyannote VAD requires 16000 Hz mono audio, got sample_rate={} channels={}",
+                audio.sample_rate(),
+                audio.channels()
+            )));
+        }
+        let batch = self
+            .runner
+            .speech_frames(audio.samples(), audio.sample_rate())?;
+        let segments =
+            pyannote_frames_to_segments(&batch.frames, self.onset, self.offset, self.chunk_size)?;
+        let mut diagnostics = vec![
+            format!("pyannoteVadWindows={}", batch.windows),
+            format!("pyannoteVadFrames={}", batch.frames.len()),
+            "native pyannote VAD completed".to_string(),
+        ];
+        diagnostics.extend(self.diagnostics.clone());
+        Ok(VadResponse {
+            segments,
+            diagnostics,
+        })
+    }
+}
+
+#[cfg(any(feature = "pyannote-vad", test))]
+fn pyannote_frames_to_segments(
+    frames: &[PyannoteVadFrame],
+    onset: f32,
+    offset: f32,
+    max_duration: f64,
+) -> Result<Vec<SpeechSpan>> {
+    if frames.iter().any(|frame| {
+        !frame.start_seconds.is_finite()
+            || !frame.end_seconds.is_finite()
+            || !frame.score.is_finite()
+            || frame.end_seconds <= frame.start_seconds
+    }) {
+        return Err(DetectError::InvalidArgument(
+            "pyannote VAD frames must be finite and have positive duration".to_string(),
+        ));
+    }
+
+    let mut sorted = frames.to_vec();
+    sorted.sort_by(|left, right| {
+        left.start_seconds
+            .partial_cmp(&right.start_seconds)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                left.end_seconds
+                    .partial_cmp(&right.end_seconds)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+
+    let Some(first) = sorted.first().copied() else {
+        return Ok(Vec::new());
+    };
+    let mut segments = Vec::new();
+    let mut start = first.start_seconds;
+    let mut is_active = first.score > onset;
+    let mut active_frames = is_active.then_some(vec![first]).unwrap_or_default();
+    let mut last_timestamp = first.start_seconds;
+    for frame in sorted.into_iter().skip(1) {
+        let timestamp = frame.start_seconds;
+        if is_active {
+            if timestamp - start > max_duration {
+                let search_after = active_frames.len() / 2;
+                let cut_index = active_frames
+                    .iter()
+                    .enumerate()
+                    .skip(search_after)
+                    .min_by(|(_, left), (_, right)| left.score.total_cmp(&right.score))
+                    .map(|(index, _)| index)
+                    .unwrap_or(search_after);
+                let cut_timestamp = active_frames[cut_index].start_seconds;
+                push_pyannote_segment(
+                    &mut segments,
+                    start,
+                    cut_timestamp,
+                    &active_frames[..=cut_index],
+                )?;
+                start = cut_timestamp;
+                active_frames = active_frames.into_iter().skip(cut_index + 1).collect();
+            } else if frame.score < offset {
+                push_pyannote_segment(&mut segments, start, timestamp, &active_frames)?;
+                start = timestamp;
+                is_active = false;
+                active_frames.clear();
+            }
+            active_frames.push(frame);
+        } else if frame.score > onset {
+            start = timestamp;
+            is_active = true;
+            active_frames.push(frame);
+        }
+        last_timestamp = timestamp;
+    }
+
+    if is_active {
+        push_pyannote_segment(&mut segments, start, last_timestamp, &active_frames)?;
+    }
+    Ok(segments)
+}
+
+#[cfg(any(feature = "pyannote-vad", test))]
+fn push_pyannote_segment(
+    segments: &mut Vec<SpeechSpan>,
+    start: f64,
+    end: f64,
+    frames: &[PyannoteVadFrame],
+) -> Result<()> {
+    if end <= start {
+        return Ok(());
+    }
+    let score = frames.iter().map(|frame| frame.score).fold(0.0, f32::max);
+    segments.push(SpeechSpan::new(start, end, score)?);
+    Ok(())
+}
+
+#[cfg(any(feature = "pyannote-vad", test))]
+fn aggregate_pyannote_scores(
+    windows: &[(usize, Vec<f32>)],
+    minimum_frame_count: usize,
+) -> Vec<f32> {
+    let frame_count = windows
+        .iter()
+        .map(|(start, scores)| start + scores.len())
+        .max()
+        .unwrap_or(0)
+        .max(minimum_frame_count);
+    let mut sums = vec![0.0_f64; frame_count];
+    let mut weights = vec![0.0_f64; frame_count];
+    for (start, scores) in windows {
+        for (index, score) in scores.iter().copied().enumerate() {
+            let weight = if scores.len() <= 1 {
+                1.0
+            } else {
+                0.54 - 0.46
+                    * (std::f64::consts::TAU * index as f64 / (scores.len() - 1) as f64).cos()
+            };
+            sums[start + index] += f64::from(score) * weight;
+            weights[start + index] += weight;
+        }
+    }
+    sums.into_iter()
+        .zip(weights)
+        .map(|(sum, weight)| {
+            if weight <= f64::EPSILON {
+                0.0
+            } else {
+                (sum / weight) as f32
+            }
+        })
+        .collect()
+}
+
+#[cfg(feature = "pyannote-vad")]
+struct OnnxPyannoteRunner {
+    session: runtime_onnx::OnnxSession,
+    model: PyannoteVadModelShape,
+}
+
+#[cfg(feature = "pyannote-vad")]
+#[derive(Debug, Clone)]
+struct PyannoteVadModelShape {
+    input_name: String,
+    output_name: Option<String>,
+    input_shape: Vec<usize>,
+    window_samples: usize,
+    step_samples: usize,
+    frames: Option<usize>,
+    speakers: Option<usize>,
+    frame_duration_seconds: f64,
+    frame_step_seconds: f64,
+}
+
+#[cfg(feature = "pyannote-vad")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PyannoteVadManifest {
+    #[serde(default)]
+    schema_version: Option<u32>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    source: Option<PyannoteVadSourceManifest>,
+    #[serde(default)]
+    files: BTreeMap<String, String>,
+    #[serde(default)]
+    sample_rate: Option<u32>,
+    #[serde(default)]
+    segmentation: Option<PyannoteVadSegmentationManifest>,
+    #[serde(default)]
+    tensor_contract: Option<PyannoteVadTensorContractManifest>,
+}
+
+#[cfg(feature = "pyannote-vad")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PyannoteVadSourceManifest {
+    model_id: String,
+    revision: String,
+}
+
+#[cfg(feature = "pyannote-vad")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PyannoteVadSegmentationManifest {
+    #[serde(default)]
+    input_name: Option<String>,
+    #[serde(default)]
+    output_name: Option<String>,
+    duration_seconds: f64,
+    #[serde(default)]
+    step_ratio: Option<f64>,
+    #[serde(default)]
+    frames: Option<usize>,
+    #[serde(default)]
+    local_speakers: Option<usize>,
+}
+
+#[cfg(feature = "pyannote-vad")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PyannoteVadTensorContractManifest {
+    #[serde(default)]
+    input_name: Option<String>,
+    #[serde(default)]
+    output_name: Option<String>,
+    #[serde(default)]
+    input_shape: Option<Vec<usize>>,
+    window_seconds: f64,
+    #[serde(default)]
+    frame_count: Option<usize>,
+    #[serde(default)]
+    local_speaker_count: Option<usize>,
+    #[serde(default)]
+    sample_rate: Option<u32>,
+}
+
+#[cfg(feature = "pyannote-vad")]
+impl OnnxPyannoteRunner {
+    fn from_options(options: PyannoteVadOptions) -> Result<Self> {
+        let session = runtime_onnx::from_file_cpu_single_threaded(&options.model_path)
+            .map_err(pyannote_onnx_source)?;
+        let metadata = session.metadata().map_err(pyannote_onnx_source)?;
+        let manifest = load_pyannote_manifest(&options.model_path)?;
+        let model = pyannote_model_shape(&metadata, &options, manifest.as_ref())?;
+        Ok(Self { session, model })
+    }
+}
+
+/// Validates the local pyannote VAD bundle consumed by this provider.
+///
+/// This defines the supported source models and requires an explicit local
+/// manifest with SHA-256 entries. No network access or model-weight loading is
+/// performed. Callers can translate the returned provider-owned error at their
+/// product boundary.
+#[cfg(feature = "pyannote-vad")]
+pub fn inspect_pyannote_vad_bundle(
+    options: &PyannoteVadOptions,
+) -> Result<PyannoteVadBundleReport> {
+    if !options.model_path.is_file() {
+        return Err(DetectError::InvalidArgument(format!(
+            "pyannote VAD model `{}` does not exist or is not a file",
+            options.model_path.display()
+        )));
+    }
+    let (manifest_path, manifest) = load_required_pyannote_manifest(&options.model_path)?;
+    validate_pyannote_vad_manifest(&manifest)?;
+    validate_pyannote_vad_checksums(&options.model_path, &manifest)?;
+    let metadata =
+        runtime_onnx::inspect_model_metadata(&options.model_path).map_err(pyannote_onnx_source)?;
+    let model = pyannote_model_shape(&metadata, options, Some(&manifest))?;
+    Ok(PyannoteVadBundleReport {
+        model_path: options.model_path.clone(),
+        manifest_path,
+        input_name: model.input_name,
+        output_name: model.output_name,
+        window_samples: model.window_samples,
+        supported_model_ids: vec![
+            "pyannote/segmentation-3.0".to_string(),
+            "pyannote/speaker-diarization-community-1".to_string(),
+        ],
+    })
+}
+
+#[cfg(feature = "pyannote-vad")]
+impl PyannoteFrameRunner for OnnxPyannoteRunner {
+    fn speech_frames(&mut self, samples: &[f32], sample_rate: u32) -> Result<PyannoteFrameBatch> {
+        if sample_rate != PYANNOTE_SAMPLE_RATE {
+            return Err(DetectError::InvalidArgument(format!(
+                "pyannote VAD requires 16000 Hz audio, got {sample_rate}"
+            )));
+        }
+
+        let mut score_windows = Vec::new();
+        let mut windows = 0usize;
+        let mut start = 0usize;
+        loop {
+            let mut values = vec![0.0_f32; self.model.window_samples];
+            let end = (start + self.model.window_samples).min(samples.len());
+            if start < samples.len() {
+                values[..end - start].copy_from_slice(&samples[start..end]);
+            }
+            let outputs = self
+                .session
+                .run(vec![runtime_onnx::single_f32_input(
+                    self.model.input_name.clone(),
+                    self.model.input_shape.clone(),
+                    values,
+                )
+                .map_err(pyannote_onnx_invalid)?])
+                .map_err(pyannote_onnx_source)?;
+            let output = if let Some(output_name) = self.model.output_name.as_deref() {
+                runtime_onnx::f32_output_by_name_or_index(&outputs, output_name, 0)
+                    .map_err(pyannote_onnx_invalid)?
+            } else {
+                runtime_onnx::first_f32_output(&outputs).map_err(pyannote_onnx_invalid)?
+            };
+            let window_start_seconds = start as f64 / PYANNOTE_SAMPLE_RATE as f64;
+            let global_start_frame =
+                (window_start_seconds / self.model.frame_step_seconds).round() as usize;
+            score_windows.push((
+                global_start_frame,
+                pyannote_output_scores(output, &self.model)?,
+            ));
+            windows += 1;
+            if end >= samples.len() {
+                break;
+            }
+            start += self.model.step_samples;
+        }
+
+        let audio_duration_seconds = samples.len() as f64 / PYANNOTE_SAMPLE_RATE as f64;
+        let frame_offset_seconds = 0.5 * self.model.frame_duration_seconds;
+        let loose_frame_count =
+            (audio_duration_seconds / self.model.frame_step_seconds).ceil() as usize;
+        let frames = aggregate_pyannote_scores(&score_windows, loose_frame_count)
+            .into_iter()
+            .enumerate()
+            .take_while(|(frame, _)| {
+                *frame as f64 * self.model.frame_step_seconds < audio_duration_seconds
+            })
+            .map(|(frame, score)| {
+                let timestamp = frame_offset_seconds + frame as f64 * self.model.frame_step_seconds;
+                PyannoteVadFrame {
+                    start_seconds: timestamp,
+                    end_seconds: timestamp + self.model.frame_step_seconds,
+                    score,
+                }
+            })
+            .collect();
+
+        Ok(PyannoteFrameBatch { frames, windows })
+    }
+}
+
+#[cfg(feature = "pyannote-vad")]
+fn load_pyannote_manifest(model_path: &Path) -> Result<Option<PyannoteVadManifest>> {
+    let Some(parent) = model_path.parent() else {
+        return Ok(None);
+    };
+    for file_name in [
+        "pyannote_vad_manifest.json",
+        "pyannote_diarization_manifest.json",
+    ] {
+        let path = parent.join(file_name);
+        if !path.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(&path).map_err(|error| {
+            DetectError::InvalidArgument(format!(
+                "failed to read pyannote VAD manifest `{}`: {error}",
+                path.display()
+            ))
+        })?;
+        let manifest = serde_json::from_str(&text).map_err(|error| {
+            DetectError::InvalidArgument(format!(
+                "failed to parse pyannote VAD manifest `{}`: {error}",
+                path.display()
+            ))
+        })?;
+        return Ok(Some(manifest));
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "pyannote-vad")]
+fn load_required_pyannote_manifest(model_path: &Path) -> Result<(PathBuf, PyannoteVadManifest)> {
+    let parent = model_path.parent().ok_or_else(|| {
+        DetectError::InvalidArgument("pyannote VAD model path has no parent directory".to_string())
+    })?;
+    for file_name in [
+        "pyannote_vad_manifest.json",
+        "pyannote_diarization_manifest.json",
+    ] {
+        let path = parent.join(file_name);
+        if !path.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(&path).map_err(|error| {
+            DetectError::InvalidArgument(format!(
+                "failed to read pyannote VAD manifest `{}`: {error}",
+                path.display()
+            ))
+        })?;
+        let manifest = serde_json::from_str(&text).map_err(|error| {
+            DetectError::InvalidArgument(format!(
+                "failed to parse pyannote VAD manifest `{}`: {error}",
+                path.display()
+            ))
+        })?;
+        return Ok((path, manifest));
+    }
+    Err(DetectError::InvalidArgument(format!(
+        "pyannote VAD bundle `{}` is missing pyannote_vad_manifest.json or pyannote_diarization_manifest.json",
+        parent.display()
+    )))
+}
+
+#[cfg(feature = "pyannote-vad")]
+fn validate_pyannote_vad_manifest(manifest: &PyannoteVadManifest) -> Result<()> {
+    if manifest.schema_version != Some(1) {
+        return Err(DetectError::InvalidArgument(
+            "pyannote VAD manifest schemaVersion must be 1".to_string(),
+        ));
+    }
+    if !matches!(
+        manifest.kind.as_deref(),
+        Some("pyannote-vad" | "pyannote-diarization")
+    ) {
+        return Err(DetectError::InvalidArgument(
+            "pyannote VAD manifest kind must be pyannote-vad or pyannote-diarization".to_string(),
+        ));
+    }
+    let source = manifest.source.as_ref().ok_or_else(|| {
+        DetectError::InvalidArgument("pyannote VAD manifest source is required".to_string())
+    })?;
+    if !matches!(
+        source.model_id.as_str(),
+        "pyannote/segmentation-3.0" | "pyannote/speaker-diarization-community-1"
+    ) || source.revision.len() != 40
+        || !source.revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(DetectError::InvalidArgument(
+            "pyannote VAD manifest source modelId or pinned revision is unsupported".to_string(),
+        ));
+    }
+    if manifest.files.is_empty() {
+        return Err(DetectError::InvalidArgument(
+            "pyannote VAD manifest must checksum its local bundle files".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "pyannote-vad")]
+fn validate_pyannote_vad_checksums(
+    model_path: &Path,
+    manifest: &PyannoteVadManifest,
+) -> Result<()> {
+    let parent = model_path.parent().ok_or_else(|| {
+        DetectError::InvalidArgument("pyannote VAD model path has no parent directory".to_string())
+    })?;
+    for (file, expected) in &manifest.files {
+        if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(DetectError::InvalidArgument(format!(
+                "pyannote VAD manifest checksum for `{file}` is not SHA-256"
+            )));
+        }
+        let path = parent.join(file);
+        let bytes = fs::read(&path).map_err(|error| {
+            DetectError::InvalidArgument(format!(
+                "failed to read checksummed pyannote VAD file `{}`: {error}",
+                path.display()
+            ))
+        })?;
+        let actual = hex::encode(Sha256::digest(bytes));
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(DetectError::InvalidArgument(format!(
+                "pyannote VAD checksum mismatch for `{file}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "pyannote-vad")]
+fn pyannote_model_shape(
+    metadata: &runtime_onnx::OnnxSessionMetadata,
+    options: &PyannoteVadOptions,
+    manifest: Option<&PyannoteVadManifest>,
+) -> Result<PyannoteVadModelShape> {
+    let manifest_segmentation = manifest.and_then(|manifest| manifest.segmentation.as_ref());
+    let tensor_contract = manifest.and_then(|manifest| manifest.tensor_contract.as_ref());
+    if manifest
+        .and_then(|manifest| manifest.sample_rate)
+        .or_else(|| tensor_contract.and_then(|contract| contract.sample_rate))
+        .is_some_and(|sample_rate| sample_rate != PYANNOTE_SAMPLE_RATE)
+    {
+        return Err(DetectError::InvalidArgument(format!(
+            "pyannote VAD manifest sampleRate must be {PYANNOTE_SAMPLE_RATE}"
+        )));
+    }
+    let input_name = options
+        .input_name
+        .clone()
+        .or_else(|| manifest_segmentation.and_then(|segmentation| segmentation.input_name.clone()))
+        .or_else(|| tensor_contract.and_then(|contract| contract.input_name.clone()))
+        .or_else(|| metadata.inputs.first().map(|input| input.name.clone()))
+        .ok_or_else(|| {
+            DetectError::InvalidArgument("pyannote ONNX model has no inputs".to_string())
+        })?;
+    let input = metadata
+        .inputs
+        .iter()
+        .find(|input| input.name == input_name)
+        .ok_or_else(|| {
+            DetectError::InvalidArgument(format!(
+                "pyannote ONNX input `{input_name}` was not found; available inputs: {}",
+                metadata
+                    .inputs
+                    .iter()
+                    .map(|input| input.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        })?;
+    if input.element_type != Some(runtime_onnx::OnnxTensorElementType::F32) {
+        return Err(DetectError::InvalidArgument(format!(
+            "pyannote ONNX input `{input_name}` must be f32"
+        )));
+    }
+    let output_name = options
+        .output_name
+        .clone()
+        .or_else(|| manifest_segmentation.and_then(|segmentation| segmentation.output_name.clone()))
+        .or_else(|| tensor_contract.and_then(|contract| contract.output_name.clone()));
+    if let Some(output_name) = output_name.as_deref() {
+        let output = metadata
+            .outputs
+            .iter()
+            .find(|output| output.name == output_name)
+            .ok_or_else(|| {
+                DetectError::InvalidArgument(format!(
+                    "pyannote ONNX output `{output_name}` was not found; available outputs: {}",
+                    metadata
+                        .outputs
+                        .iter()
+                        .map(|output| output.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            })?;
+        if output.element_type != Some(runtime_onnx::OnnxTensorElementType::F32) {
+            return Err(DetectError::InvalidArgument(format!(
+                "pyannote ONNX output `{output_name}` must be f32"
+            )));
+        }
+    } else if !metadata
+        .outputs
+        .iter()
+        .any(|output| output.element_type == Some(runtime_onnx::OnnxTensorElementType::F32))
+    {
+        return Err(DetectError::InvalidArgument(
+            "pyannote ONNX model must expose at least one f32 output".to_string(),
+        ));
+    }
+
+    let window_seconds = manifest_segmentation
+        .map(|segmentation| segmentation.duration_seconds)
+        .or_else(|| tensor_contract.map(|contract| contract.window_seconds))
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+        .or_else(|| {
+            fixed_audio_samples(input).map(|samples| samples as f64 / PYANNOTE_SAMPLE_RATE as f64)
+        })
+        .unwrap_or(PYANNOTE_DEFAULT_WINDOW_SECONDS);
+    let window_samples = ((window_seconds * PYANNOTE_SAMPLE_RATE as f64).round() as usize).max(1);
+    let input_shape = fixed_input_shape(input)
+        .or_else(|| {
+            tensor_contract
+                .and_then(|contract| contract.input_shape.clone())
+                .filter(|shape| !shape.is_empty() && shape.iter().all(|dimension| *dimension > 0))
+        })
+        .unwrap_or_else(|| vec![1, window_samples]);
+    let step_ratio = manifest_segmentation
+        .and_then(|segmentation| segmentation.step_ratio)
+        .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+        .unwrap_or(PYANNOTE_DEFAULT_STEP_RATIO);
+    let step_samples = ((window_samples as f64 * step_ratio).round() as usize).max(1);
+    let frames = manifest_segmentation
+        .and_then(|segmentation| segmentation.frames)
+        .or_else(|| tensor_contract.and_then(|contract| contract.frame_count));
+    let canonical_segmentation = manifest
+        .and_then(|manifest| manifest.source.as_ref())
+        .is_some_and(|source| {
+            matches!(
+                source.model_id.as_str(),
+                "pyannote/segmentation-3.0" | "pyannote/speaker-diarization-community-1"
+            )
+        });
+    let fallback_frame_seconds = window_seconds / frames.unwrap_or(1).max(1) as f64;
+    let (frame_duration_seconds, frame_step_seconds) = if canonical_segmentation {
+        (
+            PYANNOTE_SEGMENTATION_FRAME_DURATION_SECONDS,
+            PYANNOTE_SEGMENTATION_FRAME_STEP_SECONDS,
+        )
+    } else {
+        (fallback_frame_seconds, fallback_frame_seconds)
+    };
+    Ok(PyannoteVadModelShape {
+        input_name,
+        output_name,
+        input_shape,
+        window_samples,
+        step_samples,
+        frames,
+        speakers: manifest_segmentation
+            .and_then(|segmentation| segmentation.local_speakers)
+            .or_else(|| tensor_contract.and_then(|contract| contract.local_speaker_count)),
+        frame_duration_seconds,
+        frame_step_seconds,
+    })
+}
+
+#[cfg(feature = "pyannote-vad")]
+fn fixed_input_shape(input: &runtime_onnx::OnnxIoInfo) -> Option<Vec<usize>> {
+    input
+        .dimensions
+        .iter()
+        .map(|dimension| match dimension {
+            runtime_onnx::OnnxDimension::Fixed(value) => Some(*value),
+            runtime_onnx::OnnxDimension::Symbolic(_) | runtime_onnx::OnnxDimension::Unknown => None,
+        })
+        .collect()
+}
+
+#[cfg(feature = "pyannote-vad")]
+fn fixed_audio_samples(input: &runtime_onnx::OnnxIoInfo) -> Option<usize> {
+    fixed_input_shape(input).and_then(|shape| shape.into_iter().rfind(|value| *value > 1))
+}
+
+#[cfg(all(feature = "pyannote-vad", test))]
+fn pyannote_output_frames(
+    output: &runtime_onnx::OnnxF32Tensor,
+    model: &PyannoteVadModelShape,
+    window_start_seconds: f64,
+) -> Result<Vec<PyannoteVadFrame>> {
+    let scores = pyannote_output_scores(output, model)?;
+    let frame_offset_seconds = 0.5 * model.frame_duration_seconds;
+    Ok(scores
+        .into_iter()
+        .enumerate()
+        .map(|(frame, score)| {
+            let timestamp = window_start_seconds
+                + frame_offset_seconds
+                + frame as f64 * model.frame_step_seconds;
+            PyannoteVadFrame {
+                start_seconds: timestamp,
+                end_seconds: timestamp + model.frame_step_seconds,
+                score,
+            }
+        })
+        .collect())
+}
+
+#[cfg(feature = "pyannote-vad")]
+fn pyannote_output_scores(
+    output: &runtime_onnx::OnnxF32Tensor,
+    model: &PyannoteVadModelShape,
+) -> Result<Vec<f32>> {
+    let (frames, output_classes) = pyannote_output_shape(output, model)?;
+    let powerset = model
+        .speakers
+        .is_some_and(|speakers| is_powerset_output(speakers, output_classes));
+    let mut result = Vec::with_capacity(frames);
+    for frame in 0..frames {
+        let values = &output.values[frame * output_classes..(frame + 1) * output_classes];
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err(DetectError::InvalidArgument(
+                "pyannote ONNX output scores must be finite".to_string(),
+            ));
+        }
+        let score = if powerset {
+            // pyannote segmentation-3.0 emits log probabilities in powerset
+            // class order: the empty/non-speech set is always class zero.
+            let predicted_class = values
+                .iter()
+                .enumerate()
+                .max_by(|(_, left), (_, right)| left.total_cmp(right))
+                .map(|(class, _)| class)
+                .unwrap_or(0);
+            if predicted_class == 0 {
+                0.0
+            } else {
+                1.0
+            }
+        } else {
+            values.iter().copied().fold(0.0_f32, f32::max)
+        };
+        result.push(score);
+    }
+    Ok(result)
+}
+
+#[cfg(feature = "pyannote-vad")]
+fn is_powerset_output(speakers: usize, output_classes: usize) -> bool {
+    if speakers == 0 || output_classes <= speakers {
+        return false;
+    }
+    let mut classes = 1usize;
+    let mut combinations = 1usize;
+    for set_size in 1..=speakers {
+        combinations = combinations * (speakers + 1 - set_size) / set_size;
+        classes += combinations;
+        if classes == output_classes {
+            return true;
+        }
+        if classes > output_classes {
+            return false;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "pyannote-vad")]
+fn pyannote_output_shape(
+    output: &runtime_onnx::OnnxF32Tensor,
+    model: &PyannoteVadModelShape,
+) -> Result<(usize, usize)> {
+    let values = output.values.len();
+    match output.shape.as_slice() {
+        [1, frames, speakers] => Ok((*frames, *speakers)),
+        [1, frames] if model.speakers.is_none() || model.speakers == Some(1) => Ok((*frames, 1)),
+        [frames, speakers] => Ok((*frames, *speakers)),
+        [frames] if model.speakers.is_none() || model.speakers == Some(1) => Ok((*frames, 1)),
+        _ => match (model.frames, model.speakers) {
+            (Some(frames), Some(speakers)) if frames * speakers == values => Ok((frames, speakers)),
+            (Some(frames), None) if values.is_multiple_of(frames) => Ok((frames, values / frames)),
+            (None, Some(speakers)) if values.is_multiple_of(speakers) => {
+                Ok((values / speakers, speakers))
+            }
+            _ => Err(DetectError::InvalidArgument(format!(
+                "pyannote ONNX output shape {:?} could not be interpreted as VAD frames",
+                output.shape
+            ))),
+        },
+    }
+}
+
+#[cfg(feature = "pyannote-vad")]
+fn pyannote_onnx_source(error: runtime_onnx::OnnxRuntimeError) -> DetectError {
+    DetectError::Source(format!("pyannote ONNX runtime error: {error}"))
+}
+
+#[cfg(feature = "pyannote-vad")]
+fn pyannote_onnx_invalid(error: runtime_onnx::OnnxRuntimeError) -> DetectError {
+    DetectError::InvalidArgument(format!("pyannote ONNX tensor error: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(feature = "pyannote-vad")]
+    use crate::vad_test_support::VadRequest;
+    use crate::vad_test_support::{vad_request, DetectRequest};
+    use crate::LoadedAudio;
+
+    #[derive(Debug)]
+    struct MockPyannoteRunner {
+        frames: Vec<PyannoteVadFrame>,
+        windows: usize,
+    }
+
+    impl PyannoteFrameRunner for MockPyannoteRunner {
+        fn speech_frames(
+            &mut self,
+            _samples: &[f32],
+            _sample_rate: u32,
+        ) -> Result<PyannoteFrameBatch> {
+            Ok(PyannoteFrameBatch {
+                frames: self.frames.clone(),
+                windows: self.windows,
+            })
+        }
+    }
+
+    #[test]
+    fn pyannote_provider_uses_onset_and_offset_hysteresis() {
+        let mut provider = PyannoteVadTranscriptionProvider::new_for_runner(
+            0.5,
+            0.3,
+            30.0,
+            Box::new(MockPyannoteRunner {
+                frames: vec![
+                    pyannote_frame(0.0, 0.1, 0.2),
+                    pyannote_frame(0.1, 0.2, 0.55),
+                    pyannote_frame(0.2, 0.3, 0.4),
+                    pyannote_frame(0.3, 0.4, 0.35),
+                    pyannote_frame(0.4, 0.5, 0.29),
+                ],
+                windows: 1,
+            }),
+            vec!["pyannoteVadModel=/models/pyannote_vad.onnx".to_string()],
+        );
+        let response = provider.detect_request(vad_request(1.0)).expect("detect");
+
+        assert_eq!(provider.provider_id(), "pyannote-vad");
+        assert_eq!(response.segments.len(), 1);
+        assert_eq!(response.segments[0].start_seconds, 0.1);
+        assert_eq!(response.segments[0].end_seconds, 0.4);
+        assert_eq!(response.segments[0].score, 0.55);
+        assert!(response
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic == "pyannoteVadWindows=1"));
+        assert!(response
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic == "pyannoteVadFrames=5"));
+        assert!(response
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic == "native pyannote VAD completed"));
+        assert!(response
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic == "pyannoteVadModel=/models/pyannote_vad.onnx"));
+    }
+
+    #[test]
+    fn pyannote_provider_returns_speech_unmerged() {
+        let mut provider = PyannoteVadTranscriptionProvider::new_for_runner(
+            0.5,
+            0.3,
+            5.0,
+            Box::new(MockPyannoteRunner {
+                frames: vec![
+                    pyannote_frame(0.0, 3.0, 0.8),
+                    pyannote_frame(3.0, 3.1, 0.2),
+                    pyannote_frame(3.2, 6.0, 0.8),
+                    pyannote_frame(6.0, 6.1, 0.2),
+                    pyannote_frame(6.2, 8.0, 0.8),
+                    pyannote_frame(8.0, 8.1, 0.2),
+                ],
+                windows: 1,
+            }),
+            Vec::new(),
+        );
+        let response = provider.detect_request(vad_request(12.0)).expect("detect");
+
+        // Merging up to the chunk size is the pipeline's job.
+        let spans = response
+            .segments
+            .iter()
+            .map(|span| (span.start_seconds, span.end_seconds))
+            .collect::<Vec<_>>();
+        assert_eq!(spans, vec![(0.0, 3.0), (3.2, 6.0), (6.2, 8.0)]);
+    }
+
+    #[test]
+    fn pyannote_overlap_add_uses_hamming_weights() {
+        let scores =
+            aggregate_pyannote_scores(&[(0, vec![1.0, 1.0, 1.0]), (1, vec![0.0, 0.0, 0.0])], 4);
+
+        assert_eq!(scores.len(), 4);
+        assert!((scores[0] - 1.0).abs() < 1.0e-6);
+        assert!((scores[1] - (1.0 / 1.08)).abs() < 1.0e-6);
+        assert!((scores[2] - (0.08 / 1.08)).abs() < 1.0e-6);
+        assert!(scores[3].abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn pyannote_overlap_add_fills_uncovered_loose_crop_frames_with_zero() {
+        let scores = aggregate_pyannote_scores(&[(0, vec![1.0, 1.0])], 4);
+
+        assert_eq!(scores, vec![1.0, 1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn pyannote_binarization_min_cuts_long_speech_at_second_half_minimum() {
+        let frames = vec![
+            pyannote_frame(0.0, 1.0, 0.8),
+            pyannote_frame(1.0, 2.0, 0.7),
+            pyannote_frame(2.0, 3.0, 0.6),
+            pyannote_frame(3.0, 4.0, 0.2),
+            pyannote_frame(4.0, 5.0, 0.9),
+        ];
+
+        let segments =
+            pyannote_frames_to_segments(&frames, 0.5, 0.1, 2.5).expect("pyannote segments");
+
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].start_seconds, 0.0);
+        assert_eq!(segments[0].end_seconds, 2.0);
+        assert_eq!(segments[1].start_seconds, 2.0);
+        assert_eq!(segments[1].end_seconds, 4.0);
+    }
+
+    /// Issue native-whisperx#417: a region a little longer than `chunk_size`
+    /// whose lowest score is its last frame is cut at the limit, leaving a
+    /// 0.2 s remainder that Whisper hallucinates on and wav2vec2 cannot align.
+    #[test]
+    fn chunk_size_split_never_leaves_a_stub_asr_chunk() {
+        let frame_seconds = 0.1;
+        let speech_frames = 302; // 0.0 ..= 30.2 s of speech, then silence.
+        let frames = (0..speech_frames + 5)
+            .map(|index| {
+                let start = index as f64 * frame_seconds;
+                let score = if index < speech_frames {
+                    0.99 - 0.3 * index as f32 / speech_frames as f32
+                } else {
+                    0.0
+                };
+                pyannote_frame(start, start + frame_seconds, score)
+            })
+            .collect::<Vec<_>>();
+        let speech = pyannote_frames_to_segments(&frames, 0.5, 0.363, 30.0).expect("binarize");
+        assert!(
+            speech.iter().any(|span| span.duration_seconds() < 0.5),
+            "fixture must reproduce the stub: {speech:?}"
+        );
+
+        // Steady tone with one short pause at 28.50-28.60 s.
+        let sample_rate = 16_000;
+        let samples = (0..31 * sample_rate)
+            .map(|index| {
+                let seconds = f64::from(index) / f64::from(sample_rate);
+                if (28.5..28.6).contains(&seconds) {
+                    0.0
+                } else {
+                    (seconds * 220.0 * std::f64::consts::TAU).sin() as f32 * 0.5
+                }
+            })
+            .collect();
+        let audio = LoadedAudio {
+            samples,
+            sample_rate,
+            channels: 1,
+            source: None,
+        };
+        let chunks =
+            crate::asr_chunks_from_speech(speech, &audio, 31.0, Some(30.0)).expect("chunks");
+
+        assert_eq!(chunks.len(), 2, "{chunks:?}");
+        for chunk in &chunks {
+            let duration = chunk.duration_seconds();
+            assert!((1.0..=30.0).contains(&duration), "{chunks:?}");
+        }
+        assert_eq!(chunks[0].start_seconds, 0.0);
+        assert_eq!(chunks[0].end_seconds, chunks[1].start_seconds);
+        assert!((28.5..=28.6).contains(&chunks[0].end_seconds), "{chunks:?}");
+        assert!((chunks[1].end_seconds - 30.2).abs() < 1e-6, "{chunks:?}");
+    }
+
+    #[cfg(feature = "pyannote-vad")]
+    #[test]
+    #[ignore = "requires caller-owned pyannote model and WAV fixtures"]
+    fn pyannote_real_fixture_reports_reproducible_segments() {
+        let model_path = std::env::var_os("PYANNOTE_VAD_MODEL")
+            .map(PathBuf::from)
+            .expect("PYANNOTE_VAD_MODEL");
+        let audio_path = std::env::var_os("PYANNOTE_VAD_AUDIO")
+            .map(PathBuf::from)
+            .expect("PYANNOTE_VAD_AUDIO");
+        let expected_segments = std::env::var("PYANNOTE_VAD_EXPECTED_SEGMENTS")
+            .expect("PYANNOTE_VAD_EXPECTED_SEGMENTS")
+            .parse::<usize>()
+            .expect("numeric expected segment count");
+        let mut reader = hound::WavReader::open(audio_path).expect("WAV fixture");
+        let spec = reader.spec();
+        assert_eq!(spec.sample_rate, PYANNOTE_SAMPLE_RATE);
+        assert_eq!(spec.channels, 1);
+        assert_eq!(spec.sample_format, hound::SampleFormat::Int);
+        assert_eq!(spec.bits_per_sample, 16);
+        let samples = reader
+            .samples::<i16>()
+            .map(|sample| f32::from(sample.expect("PCM sample")) / f32::from(i16::MAX))
+            .collect::<Vec<_>>();
+        eprintln!("loaded {} pyannote VAD samples", samples.len());
+        let mut provider = PyannoteVadTranscriptionProvider::from_options(
+            PyannoteVadOptions {
+                model_path,
+                input_name: None,
+                output_name: None,
+                onset: 0.5,
+                offset: 0.363,
+                chunk_size: 5.0,
+            },
+            Vec::new(),
+        )
+        .expect("pyannote provider");
+        eprintln!("loaded pyannote VAD provider");
+
+        let response = provider
+            .detect_request(VadRequest {
+                audio: LoadedAudio {
+                    samples,
+                    sample_rate: spec.sample_rate,
+                    channels: spec.channels,
+                    source: None,
+                },
+                options: VadOptions::default(),
+            })
+            .expect("pyannote VAD");
+        eprintln!("detected {} pyannote VAD segments", response.segments.len());
+
+        assert_eq!(response.segments.len(), expected_segments);
+    }
+
+    #[test]
+    fn pyannote_provider_rejects_non_finite_frames() {
+        let mut provider = PyannoteVadTranscriptionProvider::new_for_runner(
+            0.5,
+            0.3,
+            30.0,
+            Box::new(MockPyannoteRunner {
+                frames: vec![pyannote_frame(0.0, 0.1, f32::NAN)],
+                windows: 1,
+            }),
+            Vec::new(),
+        );
+        let error = provider
+            .detect_request(vad_request(1.0))
+            .expect_err("non-finite pyannote frame should fail");
+
+        assert!(error
+            .to_string()
+            .contains("pyannote VAD frames must be finite"));
+    }
+
+    #[test]
+    fn pyannote_provider_rejects_invalid_audio_shape() {
+        let mut request = vad_request(1.0);
+        request.audio.channels = 2;
+        let mut provider = PyannoteVadTranscriptionProvider::new_for_runner(
+            0.5,
+            0.3,
+            30.0,
+            Box::new(MockPyannoteRunner {
+                frames: vec![pyannote_frame(0.0, 0.1, 0.8)],
+                windows: 1,
+            }),
+            Vec::new(),
+        );
+        let error = provider.detect_request(request).expect_err("should reject");
+
+        assert!(error.to_string().contains("16000 Hz mono audio"));
+        assert!(error.to_string().contains("channels=2"));
+    }
+
+    #[cfg(feature = "pyannote-vad")]
+    #[test]
+    fn pyannote_output_frames_decode_model_shape() {
+        let model = PyannoteVadModelShape {
+            input_name: "waveform".to_string(),
+            output_name: Some("scores".to_string()),
+            input_shape: vec![1, 16_000],
+            window_samples: 16_000,
+            step_samples: 1_600,
+            frames: Some(2),
+            speakers: Some(2),
+            frame_duration_seconds: 0.5,
+            frame_step_seconds: 0.5,
+        };
+        let output = runtime_onnx::OnnxF32Tensor::new(vec![1, 2, 2], vec![0.1, 0.8, 0.4, 0.2])
+            .expect("tensor");
+        let frames = pyannote_output_frames(&output, &model, 3.0).expect("frames");
+
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].start_seconds, 3.25);
+        assert_eq!(frames[0].end_seconds, 3.75);
+        assert_eq!(frames[0].score, 0.8);
+        assert_eq!(frames[1].start_seconds, 3.75);
+        assert_eq!(frames[1].end_seconds, 4.25);
+        assert_eq!(frames[1].score, 0.4);
+    }
+
+    #[cfg(feature = "pyannote-vad")]
+    #[test]
+    fn pyannote_output_frames_convert_powerset_log_probabilities_to_speech() {
+        let model = PyannoteVadModelShape {
+            input_name: "waveform".to_string(),
+            output_name: Some("scores".to_string()),
+            input_shape: vec![1, 1, 160_000],
+            window_samples: 160_000,
+            step_samples: 16_000,
+            frames: Some(2),
+            speakers: Some(3),
+            frame_duration_seconds: 5.0,
+            frame_step_seconds: 5.0,
+        };
+        let output = runtime_onnx::OnnxF32Tensor::new(
+            vec![1, 2, 7],
+            vec![
+                -0.01, -6.0, -7.0, -8.0, -9.0, -10.0, -11.0, -8.0, -0.02, -5.0, -6.0, -7.0, -8.0,
+                -9.0,
+            ],
+        )
+        .expect("powerset tensor");
+
+        let frames = pyannote_output_frames(&output, &model, 0.0).expect("frames");
+
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].score, 0.0);
+        assert_eq!(frames[1].score, 1.0);
+    }
+
+    #[cfg(feature = "pyannote-vad")]
+    #[test]
+    fn pyannote_runtime_tensor_rejects_non_finite_powerset_scores() {
+        let error = runtime_onnx::OnnxF32Tensor::new(
+            vec![1, 1, 7],
+            vec![-0.01, -6.0, -7.0, f32::NAN, -9.0, -10.0, -11.0],
+        )
+        .expect_err("non-finite score");
+
+        assert!(error
+            .to_string()
+            .contains("f32 tensor values must be finite"));
+    }
+
+    #[cfg(feature = "pyannote-vad")]
+    #[test]
+    fn powerset_output_shape_matches_supported_class_combinations() {
+        assert!(is_powerset_output(3, 4));
+        assert!(is_powerset_output(3, 7));
+        assert!(!is_powerset_output(3, 3));
+        assert!(!is_powerset_output(3, 5));
+    }
+
+    #[cfg(feature = "pyannote-vad")]
+    #[test]
+    fn pyannote_model_shape_validates_metadata_and_manifest() {
+        let metadata = pyannote_metadata(
+            vec![
+                runtime_onnx::OnnxDimension::Fixed(1),
+                runtime_onnx::OnnxDimension::Fixed(48_000),
+            ],
+            Some(runtime_onnx::OnnxTensorElementType::F32),
+            Some(runtime_onnx::OnnxTensorElementType::F32),
+        );
+        let manifest = PyannoteVadManifest {
+            schema_version: None,
+            kind: None,
+            source: None,
+            files: BTreeMap::new(),
+            sample_rate: Some(PYANNOTE_SAMPLE_RATE),
+            segmentation: Some(PyannoteVadSegmentationManifest {
+                input_name: Some("waveform".to_string()),
+                output_name: Some("scores".to_string()),
+                duration_seconds: 3.0,
+                step_ratio: Some(0.25),
+                frames: Some(12),
+                local_speakers: Some(3),
+            }),
+            tensor_contract: None,
+        };
+        let shape = pyannote_model_shape(&metadata, &pyannote_options(), Some(&manifest))
+            .expect("valid shape");
+
+        assert_eq!(shape.input_name, "waveform");
+        assert_eq!(shape.output_name.as_deref(), Some("scores"));
+        assert_eq!(shape.input_shape, vec![1, 48_000]);
+        assert_eq!(shape.window_samples, 48_000);
+        assert_eq!(shape.step_samples, 12_000);
+        assert_eq!(shape.frames, Some(12));
+        assert_eq!(shape.speakers, Some(3));
+        assert_eq!(shape.frame_duration_seconds, 0.25);
+        assert_eq!(shape.frame_step_seconds, 0.25);
+    }
+
+    #[cfg(feature = "pyannote-vad")]
+    #[test]
+    fn pyannote_model_shape_reads_verified_bundle_tensor_contract() {
+        let metadata = pyannote_metadata(
+            vec![
+                runtime_onnx::OnnxDimension::Fixed(1),
+                runtime_onnx::OnnxDimension::Fixed(1),
+                runtime_onnx::OnnxDimension::Fixed(160_000),
+            ],
+            Some(runtime_onnx::OnnxTensorElementType::F32),
+            Some(runtime_onnx::OnnxTensorElementType::F32),
+        );
+        let manifest: PyannoteVadManifest = serde_json::from_value(serde_json::json!({
+            "source": {
+                "modelId": "pyannote/segmentation-3.0",
+                "revision": "pinned"
+            },
+            "tensorContract": {
+                "frameCount": 589,
+                "inputName": "waveform",
+                "inputShape": [1, 1, 160000],
+                "localSpeakerCount": 3,
+                "outputName": "scores",
+                "sampleRate": 16000,
+                "windowSeconds": 10.0
+            }
+        }))
+        .expect("verified bundle manifest");
+
+        let shape = pyannote_model_shape(&metadata, &pyannote_options(), Some(&manifest))
+            .expect("valid shape");
+
+        assert_eq!(shape.input_name, "waveform");
+        assert_eq!(shape.output_name.as_deref(), Some("scores"));
+        assert_eq!(shape.input_shape, vec![1, 1, 160_000]);
+        assert_eq!(shape.window_samples, 160_000);
+        assert_eq!(shape.step_samples, 16_000);
+        assert_eq!(shape.frames, Some(589));
+        assert_eq!(shape.speakers, Some(3));
+        assert_eq!(
+            shape.frame_duration_seconds,
+            PYANNOTE_SEGMENTATION_FRAME_DURATION_SECONDS
+        );
+        assert_eq!(
+            shape.frame_step_seconds,
+            PYANNOTE_SEGMENTATION_FRAME_STEP_SECONDS
+        );
+    }
+
+    #[cfg(feature = "pyannote-vad")]
+    #[test]
+    fn pyannote_model_shape_rejects_incompatible_metadata() {
+        let metadata = pyannote_metadata(
+            vec![
+                runtime_onnx::OnnxDimension::Fixed(1),
+                runtime_onnx::OnnxDimension::Fixed(16_000),
+            ],
+            Some(runtime_onnx::OnnxTensorElementType::I64),
+            Some(runtime_onnx::OnnxTensorElementType::F32),
+        );
+        let error = pyannote_model_shape(&metadata, &pyannote_options(), None)
+            .expect_err("non-f32 pyannote input should fail");
+
+        assert!(error.to_string().contains("pyannote ONNX input"));
+        assert!(error.to_string().contains("must be f32"));
+    }
+
+    fn pyannote_frame(start_seconds: f64, end_seconds: f64, score: f32) -> PyannoteVadFrame {
+        PyannoteVadFrame {
+            start_seconds,
+            end_seconds,
+            score,
+        }
+    }
+
+    #[cfg(feature = "pyannote-vad")]
+    fn pyannote_options() -> PyannoteVadOptions {
+        PyannoteVadOptions {
+            model_path: PathBuf::from("/models/pyannote_vad.onnx"),
+            input_name: None,
+            output_name: None,
+            onset: 0.5,
+            offset: 0.3,
+            chunk_size: 30.0,
+        }
+    }
+
+    #[cfg(feature = "pyannote-vad")]
+    fn pyannote_metadata(
+        input_dimensions: Vec<runtime_onnx::OnnxDimension>,
+        input_type: Option<runtime_onnx::OnnxTensorElementType>,
+        output_type: Option<runtime_onnx::OnnxTensorElementType>,
+    ) -> runtime_onnx::OnnxSessionMetadata {
+        runtime_onnx::OnnxSessionMetadata {
+            inputs: vec![runtime_onnx::OnnxIoInfo {
+                name: "waveform".to_string(),
+                element_type: input_type,
+                dimensions: input_dimensions,
+            }],
+            outputs: vec![runtime_onnx::OnnxIoInfo {
+                name: "scores".to_string(),
+                element_type: output_type,
+                dimensions: vec![
+                    runtime_onnx::OnnxDimension::Fixed(1),
+                    runtime_onnx::OnnxDimension::Fixed(12),
+                    runtime_onnx::OnnxDimension::Fixed(3),
+                ],
+            }],
+        }
+    }
+}

@@ -1,18 +1,34 @@
 //! Provider traits, request/response DTOs and the small provider adapters.
 
-use crate::*;
-use rubato::{
-    audioadapter_buffers::direct::InterleavedSlice, Fft, FixedSync, Resampler, WindowFunction,
+#[cfg(feature = "audio-io")]
+use std::path::Path;
+
+#[cfg(feature = "audio-io")]
+use media_core::DetectError;
+use media_core::{Result, TranscriptionContract};
+use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "alignment")]
+use crate::ctc_alignment;
+#[cfg(not(feature = "alignment"))]
+use crate::unsupported_runtime;
+use crate::{
+    invalid_request, native_audio, AlignmentOptions, DiarizationOptions,
+    NoopTranscriptionPipelineObserver, SpeakerAudio, SpeakerDiarizationResponse, SpeechSpan,
+    TranscriptionPipelineObserver, TranscriptionSource, TranscriptionTask,
 };
 
 mod candle;
+#[cfg(feature = "diarization")]
 mod diarization;
+mod diarization_report;
 mod whisper_cpp;
 mod whisperx;
 
 pub use candle::*;
-#[allow(unused_imports)] // Public providers are feature-gated.
+#[cfg(feature = "diarization")]
 pub use diarization::*;
+pub(crate) use diarization_report::*;
 pub use whisper_cpp::*;
 pub use whisperx::*;
 
@@ -286,11 +302,10 @@ impl ForcedAlignmentProvider for CtcForcedAligner {
         }
         #[cfg(not(feature = "alignment"))]
         {
-            validate_alignment_setup(&self.options)?;
-            Err(unsupported_runtime(format!(
-            "CTC alignment execution for `{}` is planned behind the alignment provider; default tests use mock alignment providers",
-            request.model_id
-        )))
+            let _ = request;
+            Err(unsupported_runtime(
+                "CTC alignment requested but the binary lacks the `alignment` feature",
+            ))
         }
     }
 }
@@ -314,121 +329,4 @@ pub(crate) fn validate_asr_request(request: &AsrRequest) -> Result<()> {
         }
     }
     Ok(())
-}
-
-pub(crate) fn normalize_samples_source(
-    samples: &[f32],
-    sample_rate: u32,
-    channels: u16,
-    source: Option<String>,
-) -> Result<LoadedAudio> {
-    if sample_rate == 0 || channels == 0 {
-        return Err(DetectError::InvalidAudioFormat {
-            sample_rate,
-            channels,
-        });
-    }
-    if samples.is_empty() {
-        return Err(invalid_request("empty audio"));
-    }
-    if !samples.len().is_multiple_of(channels as usize) {
-        return Err(invalid_request(
-            "sample count must contain complete interleaved frames",
-        ));
-    }
-    if samples.iter().any(|sample| !sample.is_finite()) {
-        return Err(invalid_request("audio samples must be finite"));
-    }
-    let mono = if channels == 1 {
-        samples.to_vec()
-    } else {
-        samples
-            .chunks_exact(channels as usize)
-            .map(|frame| frame.iter().sum::<f32>() / channels as f32)
-            .collect::<Vec<_>>()
-    };
-    let samples = if sample_rate == 16_000 {
-        mono
-    } else {
-        resample_to_16khz(&mono, sample_rate)?
-    };
-    Ok(LoadedAudio {
-        samples,
-        sample_rate: 16_000,
-        channels: 1,
-        source,
-    })
-}
-
-/// Converts mono audio to 16 kHz, filtering out content the lower rate cannot
-/// hold so that it does not alias into the speech band. Adds no delay.
-pub(crate) fn resample_to_16khz(samples: &[f32], from_rate: u32) -> Result<Vec<f32>> {
-    // Least input frames per FFT block: flat to 7.4 kHz from 48 kHz input.
-    const MIN_BLOCK_FRAMES: usize = 1024;
-    // Block size grows with the rate when it shares no factor with 16 kHz.
-    const MAX_RATE: u32 = 1_000_000;
-    if from_rate > MAX_RATE {
-        return Err(invalid_request(format!(
-            "unsupported sample rate {from_rate} Hz; expected at most {MAX_RATE} Hz"
-        )));
-    }
-    let (mut divisor, mut remainder) = (from_rate as usize, 16_000);
-    while remainder != 0 {
-        (divisor, remainder) = (remainder, divisor % remainder);
-    }
-    // Blocks hold whole periods of the rate ratio. An even count keeps half a
-    // block, the filter delay that gets trimmed, a whole number of samples.
-    let unit = from_rate as usize / divisor;
-    let block_frames = unit * MIN_BLOCK_FRAMES.div_ceil(unit).next_multiple_of(2);
-    let resample_error =
-        |error: &dyn std::fmt::Display| invalid_request(format!("failed to resample: {error}"));
-    let mut resampler = Fft::<f32>::new_custom(
-        from_rate as usize,
-        16_000,
-        block_frames,
-        1,
-        1,
-        WindowFunction::BlackmanHarris2,
-        FixedSync::Both,
-    )
-    .map_err(|error| resample_error(&error))?;
-    let input =
-        InterleavedSlice::new(samples, 1, samples.len()).map_err(|error| resample_error(&error))?;
-    let mut output = resampler
-        .process_all(&input, samples.len(), None)
-        .map_err(|error| resample_error(&error))?
-        .take_data();
-    let output_len = (samples.len() as f64 * 16_000.0 / f64::from(from_rate))
-        .round()
-        .max(1.0) as usize;
-    output.resize(output_len, 0.0);
-    Ok(output)
-}
-
-#[cfg(not(feature = "alignment"))]
-pub(crate) fn validate_alignment_setup(options: &AlignmentOptions) -> Result<()> {
-    if !cfg!(feature = "alignment") {
-        return Err(unsupported_runtime(
-            "CTC alignment requested but the binary lacks the `alignment` feature",
-        ));
-    }
-    if let Some(bundle) = &options.model_bundle {
-        validate_model_bundle_files(
-            bundle,
-            &[
-                "config.json",
-                "tokenizer.json",
-                "preprocessor_config.json",
-                "model.safetensors",
-            ],
-        )
-    } else {
-        Err(setup_error(
-            "required CTC alignment model bundle is missing",
-        ))
-    }
-}
-
-pub(crate) fn validate_model_bundle_files(bundle: &Path, files: &[&str]) -> Result<()> {
-    native_bundles::validate_required_bundle_files(bundle, files)
 }

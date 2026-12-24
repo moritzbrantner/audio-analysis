@@ -1,8 +1,5 @@
+import { WAVEFORM_VIEWPORT_EVENT } from "./page-support.js";
 import { xToTime } from "./waveform-viewport.js";
-
-// The inspector announces the detailed waveform's visible window with this event on `#waveform`
-// (detail: { startSeconds, endSeconds, durationSeconds }); the overlays follow it.
-export const WAVEFORM_VIEWPORT_EVENT = "waveform-viewport-change";
 
 const BEAT_TOGGLE_ID = "beat-overlay-toggle";
 const SECTION_TOGGLE_ID = "section-overlay-toggle";

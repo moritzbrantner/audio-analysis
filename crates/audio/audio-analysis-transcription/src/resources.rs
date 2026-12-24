@@ -108,7 +108,8 @@ pub fn inspect_alignment_resources(
         let mut cached = options.clone();
         cached.model_cache_only = true;
         let resolved = crate::ctc_alignment::resolve_alignment_model(&cached, &cached.model_id)?;
-        let bundle = crate::native_wav2vec2::resolve_wav2vec2_bundle_paths(&resolved.bundle)?;
+        let bundle =
+            crate::native_wav2vec2_bundle::resolve_wav2vec2_bundle_paths(&resolved.bundle)?;
         inspect_paths(
             resolved.model_id,
             resolved.bundle,

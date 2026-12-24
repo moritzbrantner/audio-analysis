@@ -1,8 +1,13 @@
 //! Transcript contract normalization, chunk offsets and alignment application.
 
-use crate::*;
+use media_core::{
+    Result, TranscriptCharContract, TranscriptSegmentContract, TranscriptWordContract,
+    TranscriptionContract,
+};
 
-#[allow(dead_code)] // Shared by tests and optional native/alignment feature modules.
+use crate::{model_output_mismatch, AlignedChar, AlignedWord, SpeechSpan};
+
+#[cfg(any(feature = "candle", test))]
 pub(crate) fn transcription_from_segments(
     source: Option<String>,
     language: Option<String>,

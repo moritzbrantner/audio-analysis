@@ -1,6 +1,14 @@
 //! WhisperX JSON import without running external tools.
 
-use crate::*;
+use std::collections::BTreeMap;
+
+use media_core::{
+    DetectError, Result, TranscriptCharContract, TranscriptSegmentContract, TranscriptWordContract,
+    TranscriptionContract,
+};
+use serde_json::Value;
+
+use crate::normalize_transcription_contract;
 
 /// Parses existing WhisperX JSON without running external tools.
 pub fn import_whisperx_json(bytes: &[u8]) -> Result<TranscriptionContract> {

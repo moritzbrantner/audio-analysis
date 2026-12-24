@@ -4,9 +4,11 @@ use std::path::{Path, PathBuf};
 use audio_contracts::{AudioBuffer, OwnedAudioFrame};
 #[cfg(feature = "candle")]
 use audio_contracts::{Timebase, Timestamp};
-use model_runtime::{ModelBundleManifest, ModelFileRequest, ModelPreset, ModelTask};
+use model_runtime::{ModelPreset, ModelTask};
 use serde::{Deserialize, Serialize};
 
+use crate::native_bundle::{required_preset_files, LocalBundle};
+use crate::native_device::{device_diagnostics, resolve_device, NativeTtsDeviceReport};
 use crate::{
     NativeTtsDevicePreference, PcmAudio, SpeechSynthesisDiagnostic,
     SpeechSynthesisInferenceControlsReport, SpeechSynthesisOptions, SpeechSynthesisStatus,
@@ -53,7 +55,7 @@ pub struct NativeVocosVocoderDiagnosticOutput {
     pub model_id: String,
     pub audio_generated: bool,
     pub controls: SpeechSynthesisInferenceControlsReport,
-    pub device: NativeVocosDeviceReport,
+    pub device: NativeTtsDeviceReport,
     pub bundle: NativeVocosBundleReport,
     pub mel: NativeVocosMelReport,
     #[serde(default)]
@@ -63,16 +65,6 @@ pub struct NativeVocosVocoderDiagnosticOutput {
     #[serde(skip)]
     pub audio_frame: Option<OwnedAudioFrame>,
     pub diagnostics: Vec<SpeechSynthesisDiagnostic>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct NativeVocosDeviceReport {
-    pub preference: String,
-    pub selected: String,
-    pub cuda_active: bool,
-    pub candle_feature_enabled: bool,
-    pub cuda_feature_enabled: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -209,7 +201,7 @@ pub fn run_vocos_vocoder_diagnostic(
             bundle_report,
             initial_mel,
             None,
-            vec![diagnostic(
+            vec![SpeechSynthesisDiagnostic::new(
                 "vocos_checkpoint_unsupported",
                 format!(
                     "unsupported Vocos diagnostic checkpoint `{}`; use `vocos-mel-24khz`",
@@ -228,7 +220,7 @@ pub fn run_vocos_vocoder_diagnostic(
             bundle_report,
             initial_mel,
             None,
-            vec![diagnostic(
+            vec![SpeechSynthesisDiagnostic::new(
                 "vocos_bundle_missing",
                 "Vocos vocoder diagnostics require an explicit local `bundlePath`.".to_string(),
                 Some(
@@ -248,7 +240,11 @@ pub fn run_vocos_vocoder_diagnostic(
                 bundle_report,
                 initial_mel,
                 None,
-                vec![diagnostic("vocos_bundle_invalid", message, None)],
+                vec![SpeechSynthesisDiagnostic::new(
+                    "vocos_bundle_invalid",
+                    message,
+                    None,
+                )],
             ));
         }
     };
@@ -266,7 +262,11 @@ pub fn run_vocos_vocoder_diagnostic(
                 bundle_report,
                 initial_mel,
                 None,
-                vec![diagnostic("vocos_config_unsupported", message, None)],
+                vec![SpeechSynthesisDiagnostic::new(
+                    "vocos_config_unsupported",
+                    message,
+                    None,
+                )],
             ));
         }
     };
@@ -282,7 +282,11 @@ pub fn run_vocos_vocoder_diagnostic(
                 bundle_report,
                 initial_mel,
                 None,
-                vec![diagnostic("vocos_weights_invalid", message, None)],
+                vec![SpeechSynthesisDiagnostic::new(
+                    "vocos_weights_invalid",
+                    message,
+                    None,
+                )],
             ));
         }
     };
@@ -296,7 +300,7 @@ pub fn run_vocos_vocoder_diagnostic(
             bundle_report,
             initial_mel,
             None,
-            vec![diagnostic(
+            vec![SpeechSynthesisDiagnostic::new(
                 "vocos_candle_feature_disabled",
                 "Vocos vocoder diagnostics require the `candle` feature.".to_string(),
                 Some("Rebuild audio-generation-tts with `--features candle`; add `cuda` only when CUDA execution is required."),
@@ -314,7 +318,11 @@ pub fn run_vocos_vocoder_diagnostic(
                 bundle_report,
                 initial_mel,
                 None,
-                vec![diagnostic("vocos_vocoder_failed", message, None)],
+                vec![SpeechSynthesisDiagnostic::new(
+                    "vocos_vocoder_failed",
+                    message,
+                    None,
+                )],
             ));
         }
     };
@@ -336,7 +344,7 @@ fn default_vocos_model_id() -> String {
 
 impl NativeVocosVocoderDiagnosticRequest {
     fn model_preset_required_files(&self) -> Option<Vec<String>> {
-        vocos_model_preset(&self.model_id).map(required_files_for_preset)
+        vocos_model_preset(&self.model_id).map(required_preset_files)
     }
 }
 
@@ -347,22 +355,10 @@ fn vocos_model_preset(model_id: &str) -> Option<ModelPreset> {
     }
 }
 
-fn required_files_for_preset(preset: ModelPreset) -> Vec<String> {
-    preset
-        .spec()
-        .files
-        .into_iter()
-        .filter_map(|file| match file {
-            ModelFileRequest::Required(path) => Some(path),
-            ModelFileRequest::Optional(_) | ModelFileRequest::FirstAvailable(_) => None,
-        })
-        .collect()
-}
-
 fn output(
     status: SpeechSynthesisStatus,
     request: &NativeVocosVocoderDiagnosticRequest,
-    device: NativeVocosDeviceReport,
+    device: NativeTtsDeviceReport,
     bundle: NativeVocosBundleReport,
     mel: NativeVocosMelReport,
     audio_frame: Option<OwnedAudioFrame>,
@@ -419,84 +415,8 @@ fn audio_frame_report(frame: &OwnedAudioFrame) -> NativeVocosAudioFrameReport {
     }
 }
 
-fn diagnostic(
-    code: impl Into<String>,
-    message: impl Into<String>,
-    help: Option<&str>,
-) -> SpeechSynthesisDiagnostic {
-    SpeechSynthesisDiagnostic {
-        code: code.into(),
-        message: message.into(),
-        help: help.map(str::to_string),
-    }
-}
-
-fn resolve_device(preference: NativeTtsDevicePreference) -> NativeVocosDeviceReport {
-    let selected = match preference {
-        NativeTtsDevicePreference::Cpu => "cpu".to_string(),
-        NativeTtsDevicePreference::Cuda if cfg!(feature = "cuda") && cuda_available() => {
-            "cuda:0".to_string()
-        }
-        NativeTtsDevicePreference::Cuda => "unavailable".to_string(),
-        NativeTtsDevicePreference::Auto if cfg!(feature = "cuda") && cuda_available() => {
-            "cuda:0".to_string()
-        }
-        NativeTtsDevicePreference::Auto => "cpu".to_string(),
-    };
-    NativeVocosDeviceReport {
-        preference: preference.as_str().to_string(),
-        cuda_active: selected.starts_with("cuda:"),
-        selected,
-        candle_feature_enabled: cfg!(feature = "candle"),
-        cuda_feature_enabled: cfg!(feature = "cuda"),
-    }
-}
-
-#[cfg(feature = "cuda")]
-fn cuda_available() -> bool {
-    candle_core::Device::new_cuda(0).is_ok()
-}
-
-#[cfg(not(feature = "cuda"))]
-fn cuda_available() -> bool {
-    false
-}
-
-fn device_diagnostics(device: &NativeVocosDeviceReport) -> Vec<SpeechSynthesisDiagnostic> {
-    match (device.preference.as_str(), device.selected.as_str()) {
-        ("auto", "cpu") if device.cuda_feature_enabled => vec![diagnostic(
-            "native_tts_cpu_fallback",
-            "CUDA-preferred auto device selection fell back to CPU because CUDA was unavailable."
-                .to_string(),
-            Some("Use provider.device = `cuda` to require CUDA, or keep `auto` for CPU fallback."),
-        )],
-        ("auto", "cpu") => vec![diagnostic(
-            "native_tts_cpu_fallback",
-            "Auto device selection used CPU because this build does not enable CUDA.".to_string(),
-            Some("Rebuild with `--features cuda` to prefer CUDA when hardware is available."),
-        )],
-        ("cuda", "unavailable") => vec![diagnostic(
-            "native_tts_cuda_unavailable",
-            "CUDA was requested but is unavailable to this native TTS build.".to_string(),
-            Some("Rebuild with `--features cuda` on a CUDA-capable host, or request `cpu`/`auto`."),
-        )],
-        _ => Vec::new(),
-    }
-}
-
 fn resolve_vocos_bundle(bundle: &Path, preset: ModelPreset) -> Result<ResolvedVocosBundle, String> {
-    if !bundle.exists() {
-        return Err(format!(
-            "Vocos bundle path `{}` does not exist",
-            bundle.display()
-        ));
-    }
-    if !bundle.is_dir() {
-        return Err(format!(
-            "Vocos bundle path `{}` must be a directory",
-            bundle.display()
-        ));
-    }
+    let files = LocalBundle::open("Vocos", bundle)?;
     let spec = preset.spec();
     if spec.task != ModelTask::AudioGeneration {
         return Err(format!(
@@ -504,8 +424,7 @@ fn resolve_vocos_bundle(bundle: &Path, preset: ModelPreset) -> Result<ResolvedVo
             spec.name
         ));
     }
-    let manifest = load_manifest(bundle)?;
-    let required_files = required_files_for_preset(preset);
+    let required_files = required_preset_files(preset);
     let config_remote = required_files
         .iter()
         .find(|path| path.ends_with("config.yaml") || path.ends_with("config.yml"))
@@ -519,57 +438,13 @@ fn resolve_vocos_bundle(bundle: &Path, preset: ModelPreset) -> Result<ResolvedVo
                 spec.name
             )
         })?;
-    let config = resolve_bundle_file(bundle, manifest.as_ref(), config_remote)?;
-    let weights = resolve_bundle_file(bundle, manifest.as_ref(), weights_remote)?;
+    let config = files.file(config_remote)?;
+    let weights = files.file(weights_remote)?;
     Ok(ResolvedVocosBundle {
         config,
         weights,
         required_files,
     })
-}
-
-fn load_manifest(bundle: &Path) -> Result<Option<ModelBundleManifest>, String> {
-    let manifest_path = bundle.join("manifest.json");
-    if !manifest_path.exists() {
-        return Ok(None);
-    }
-    let raw = fs::read_to_string(&manifest_path).map_err(|error| {
-        format!(
-            "failed to read model bundle manifest `{}`: {error}",
-            manifest_path.display()
-        )
-    })?;
-    serde_json::from_str(&raw).map(Some).map_err(|error| {
-        format!(
-            "failed to parse model bundle manifest `{}`: {error}",
-            manifest_path.display()
-        )
-    })
-}
-
-fn resolve_bundle_file(
-    bundle: &Path,
-    manifest: Option<&ModelBundleManifest>,
-    remote_path: &str,
-) -> Result<PathBuf, String> {
-    if let Some(file) = manifest.and_then(|manifest| manifest.files.get(remote_path)) {
-        let path = bundle.join(&file.local_path);
-        if path.exists() {
-            return Ok(path);
-        }
-    }
-    for path in [
-        bundle.join(remote_path),
-        bundle.join("files").join(remote_path),
-    ] {
-        if path.exists() {
-            return Ok(path);
-        }
-    }
-    Err(format!(
-        "Vocos bundle `{}` is missing required file `{remote_path}`",
-        bundle.display()
-    ))
 }
 
 fn load_config(path: &Path) -> Result<NativeVocosConfigReport, String> {
@@ -669,7 +544,7 @@ fn load_weights_report(path: &Path) -> Result<NativeVocosWeightsReport, String> 
 fn build_audio_frame(
     request: &NativeVocosVocoderDiagnosticRequest,
     config: &NativeVocosConfigReport,
-    device: &NativeVocosDeviceReport,
+    device: &NativeTtsDeviceReport,
 ) -> Result<(NativeVocosMelReport, OwnedAudioFrame), String> {
     let candle_device = match device.selected.as_str() {
         "cpu" | "cuda-if-available" => candle_core::Device::Cpu,
@@ -737,7 +612,7 @@ fn build_audio_frame(
 fn build_audio_frame(
     _request: &NativeVocosVocoderDiagnosticRequest,
     _config: &NativeVocosConfigReport,
-    _device: &NativeVocosDeviceReport,
+    _device: &NativeTtsDeviceReport,
 ) -> Result<(NativeVocosMelReport, OwnedAudioFrame), String> {
     Err("Vocos audio generation requires the `candle` feature".to_string())
 }

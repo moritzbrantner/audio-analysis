@@ -1,13 +1,17 @@
-//! Transcript diarization providers and speaker-assignment helpers.
+//! Transcript diarization providers.
 
-use crate::*;
+use media_core::{Result, TranscriptionContract};
+
+use crate::{
+    invalid_request, native_audio, setup_error, DiarizationOptions, EnergyVoiceActivityDetector,
+    LoadedAudio, SpeakerAudio, SpeakerDiarizationResponse, SpeakerSegmentPrediction, SpeechSpan,
+    TranscriptDiarizationProvider, VadOptions, VadResponse, VoiceActivityDetector,
+};
 
 /// Native deterministic speaker diarization adapter.
-#[cfg(feature = "diarization")]
 #[derive(Debug, Clone, Default)]
 pub struct NativeSpeakerDiarizationProvider;
 
-#[cfg(feature = "diarization")]
 impl TranscriptDiarizationProvider for NativeSpeakerDiarizationProvider {
     fn provider_id(&self) -> &str {
         "native-speaker-diarization"
@@ -82,11 +86,11 @@ impl TranscriptDiarizationProvider for NativeSpeakerDiarizationProvider {
 }
 
 /// Native pyannote community diarization adapter.
-#[cfg(all(feature = "diarization", feature = "pyannote-diarization"))]
+#[cfg(feature = "pyannote-diarization")]
 #[derive(Debug, Clone, Default)]
 pub struct PyannoteCommunityTranscriptDiarizationProvider;
 
-#[cfg(all(feature = "diarization", feature = "pyannote-diarization"))]
+#[cfg(feature = "pyannote-diarization")]
 impl TranscriptDiarizationProvider for PyannoteCommunityTranscriptDiarizationProvider {
     fn provider_id(&self) -> &str {
         "pyannote-community-diarization"
@@ -132,7 +136,6 @@ impl TranscriptDiarizationProvider for PyannoteCommunityTranscriptDiarizationPro
     }
 }
 
-#[cfg(feature = "diarization")]
 pub(crate) fn diarize_with_onnx_speaker_embeddings(
     audio: LoadedAudio,
     transcript: &TranscriptionContract,
@@ -165,11 +168,6 @@ pub(crate) fn diarize_with_onnx_speaker_embeddings(
     })
 }
 
-pub(crate) fn validate_diarization_options(options: &DiarizationOptions) -> Result<()> {
-    options.speaker.validate()
-}
-
-#[cfg(feature = "diarization")]
 pub(crate) fn speech_spans_from_transcript(
     transcript: &TranscriptionContract,
     audio_duration_seconds: f64,
@@ -224,7 +222,6 @@ pub(crate) fn speech_spans_from_transcript(
     merge_transcript_speech_spans(spans, VadOptions::default().merge_gap_seconds)
 }
 
-#[cfg(feature = "diarization")]
 pub(crate) fn transcript_timing_span(
     start_seconds: f64,
     end_seconds: f64,
@@ -258,7 +255,6 @@ pub(crate) fn transcript_timing_span(
     SpeechSpan::new(start_seconds, end_seconds, 1.0)
 }
 
-#[cfg(feature = "diarization")]
 pub(crate) fn merge_transcript_speech_spans(
     mut spans: Vec<SpeechSpan>,
     merge_gap_seconds: f64,
@@ -286,13 +282,11 @@ pub(crate) fn merge_transcript_speech_spans(
     Ok(merged)
 }
 
-#[cfg(feature = "diarization")]
 #[derive(Debug, Clone)]
 pub(crate) struct TranscriptSpeechSpanVad {
     spans: Vec<SpeechSpan>,
 }
 
-#[cfg(feature = "diarization")]
 impl VoiceActivityDetector for TranscriptSpeechSpanVad {
     fn provider_id(&self) -> &str {
         "transcript-speech-spans"
@@ -310,7 +304,6 @@ impl VoiceActivityDetector for TranscriptSpeechSpanVad {
     }
 }
 
-#[cfg(feature = "diarization")]
 pub(crate) fn stable_speaker_predictions_from_diarization(
     segments: Vec<audio_analysis_speakers::DiarizationSegment>,
 ) -> Result<Vec<SpeakerSegmentPrediction>> {
@@ -344,7 +337,6 @@ pub(crate) fn stable_speaker_predictions_from_diarization(
     merge_speaker_predictions(predictions, VadOptions::default().merge_gap_seconds as f32)
 }
 
-#[cfg(feature = "diarization")]
 pub(crate) fn normalize_speaker_prediction(
     mut segment: SpeakerSegmentPrediction,
 ) -> Result<SpeakerSegmentPrediction> {
@@ -366,7 +358,6 @@ pub(crate) fn normalize_speaker_prediction(
     Ok(segment)
 }
 
-#[cfg(feature = "diarization")]
 pub(crate) fn merge_speaker_predictions(
     segments: Vec<SpeakerSegmentPrediction>,
     merge_gap_seconds: f32,
@@ -396,113 +387,4 @@ pub(crate) fn merge_speaker_predictions(
         merged.push(segment);
     }
     Ok(merged)
-}
-
-pub(crate) fn diarization_speaker_count(response: &SpeakerDiarizationResponse) -> usize {
-    response
-        .segments
-        .iter()
-        .map(|segment| segment.speaker.as_str())
-        .collect::<std::collections::BTreeSet<_>>()
-        .len()
-}
-
-pub(crate) fn diagnostic_usize(diagnostics: &[String], key: &str) -> Option<usize> {
-    let prefix = format!("{key}=");
-    diagnostics
-        .iter()
-        .find_map(|diagnostic| diagnostic.strip_prefix(&prefix))
-        .and_then(|value| value.parse().ok())
-}
-
-pub(crate) fn diarization_progress_provider(
-    provider_id: &str,
-    options: &DiarizationOptions,
-) -> String {
-    if options
-        .model_id
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("pyannote/")
-    {
-        "pyannote".to_string()
-    } else {
-        provider_id.to_string()
-    }
-}
-
-pub(crate) fn diarization_diagnostics(
-    provider_id: &str,
-    response: &SpeakerDiarizationResponse,
-    options: &DiarizationOptions,
-) -> Vec<String> {
-    let speaker_count = diarization_speaker_count(response);
-    let mut diagnostics = vec![
-        format!("diarizationProvider={provider_id}"),
-        format!("diarizationRuntime={}", diarization_runtime_value(response)),
-        format!("diarizationModelId={}", response.model_id),
-        format!("diarizationSegmentCount={}", response.segments.len()),
-        format!("diarizationSpeakerCount={speaker_count}"),
-        format!(
-            "diarizationAssignmentPolicy={}",
-            speaker_assignment_policy_value(options.assignment_policy)
-        ),
-    ];
-    if let Some(min) = options.min_speakers {
-        diagnostics.push(format!("diarizationMinSpeakers={min}"));
-        if speaker_count < min {
-            diagnostics.push(format!(
-                "diarizationSpeakerCountBelowRequestedMin={speaker_count}/{min}"
-            ));
-            if response.segments.len() < min {
-                diagnostics.push("diarizationSpeakerBoundsSaturated=true".to_string());
-            }
-        }
-    }
-    if let Some(max) = options.max_speakers {
-        diagnostics.push(format!("diarizationMaxSpeakers={max}"));
-        if speaker_count > max {
-            diagnostics.push(format!(
-                "diarizationSpeakerCountAboveRequestedMax={speaker_count}/{max}"
-            ));
-        }
-    }
-    if options.min_speakers.is_some() || options.max_speakers.is_some() {
-        diagnostics.push("diarizationSpeakerBoundsApplied=true".to_string());
-    }
-    if diarization_runtime_is_heuristic(response) {
-        diagnostics.push("diarizationBaseline=heuristic-native".to_string());
-    } else if diarization_runtime_value(response) == "onnx" {
-        diagnostics.push("speakerEmbeddingProvider=onnx".to_string());
-        if let Some(dimension) = options.speaker_embedding_dimension {
-            diagnostics.push(format!("speakerEmbeddingDimension={dimension}"));
-        }
-        diagnostics.push("diarizationBaseline=false".to_string());
-    }
-    diagnostics
-}
-
-pub(crate) fn diarization_runtime_value(response: &SpeakerDiarizationResponse) -> &'static str {
-    match response.runtime {
-        audio_analysis_speakers::AudioRuntime::Onnx => "onnx",
-        audio_analysis_speakers::AudioRuntime::Candle => "candle",
-        audio_analysis_speakers::AudioRuntime::WhisperCpp => "whisper_cpp",
-        audio_analysis_speakers::AudioRuntime::Demucs => "demucs",
-        audio_analysis_speakers::AudioRuntime::External => "external",
-        audio_analysis_speakers::AudioRuntime::Spectral => "spectral",
-        audio_analysis_speakers::AudioRuntime::Heuristic => "heuristic",
-        audio_analysis_speakers::AudioRuntime::Imported => "imported",
-    }
-}
-
-pub(crate) fn diarization_runtime_is_heuristic(response: &SpeakerDiarizationResponse) -> bool {
-    response.runtime == audio_analysis_speakers::AudioRuntime::Heuristic
-}
-
-pub(crate) fn speaker_assignment_policy_value(policy: SpeakerAssignmentPolicy) -> &'static str {
-    match policy {
-        SpeakerAssignmentPolicy::Majority => "majority",
-        SpeakerAssignmentPolicy::NearestStart => "nearestStart",
-        SpeakerAssignmentPolicy::StrictContained => "strictContained",
-    }
 }

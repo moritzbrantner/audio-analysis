@@ -1,6 +1,10 @@
 //! whisper.cpp provider options.
 
-use crate::*;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{TranscriptionTask, WhisperCppConfig};
 
 impl From<WhisperCppConfig> for WhisperCppProviderOptions {
     fn from(value: WhisperCppConfig) -> Self {

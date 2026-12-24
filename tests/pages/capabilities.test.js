@@ -3,6 +3,9 @@ import { readFileSync } from "node:fs";
 
 const manifest = JSON.parse(readFileSync(new URL("../../site/analysis-capabilities.json", import.meta.url), "utf8"));
 const appSource = readFileSync(new URL("../../site/app.js", import.meta.url), "utf8");
+const waveformSource = readFileSync(new URL("../../site/waveform-view.js", import.meta.url), "utf8");
+const spectralSource = readFileSync(new URL("../../site/spectral-timeline.js", import.meta.url), "utf8");
+const signalSource = readFileSync(new URL("../../site/signal-statistics.js", import.meta.url), "utf8");
 const html = readFileSync(new URL("../../site/index.html", import.meta.url), "utf8");
 
 const expectedBrowserOperations = {
@@ -58,7 +61,7 @@ describe("Audio Inspector public capability contract", () => {
     );
     expect(appSource).toContain("fftSize: RHYTHM_FFT_SIZE");
     expect(appSource).toContain("hopSize: RHYTHM_HOP_SIZE");
-    expect(appSource).toContain("if (targetRate < sourceRate)");
+    expect(signalSource).toContain("if (targetRate < sourceRate)");
   });
 
   test("ships the intended input, examples, export, provenance, and usability surfaces", () => {
@@ -82,10 +85,12 @@ describe("Audio Inspector public capability contract", () => {
     expect(html).toContain('role="slider"');
     expect(html).toContain('id="spectral-timeline"');
     expect(html).toContain('tabindex="0"');
-    expect(appSource).toContain('event.key === "ArrowLeft"');
-    expect(appSource).toContain('event.key === "ArrowRight"');
-    expect(appSource).toContain('event.key === "Home"');
-    expect(appSource).toContain('event.key === "End"');
+    for (const source of [waveformSource, spectralSource]) {
+      expect(source).toContain('event.key === "ArrowLeft"');
+      expect(source).toContain('event.key === "ArrowRight"');
+      expect(source).toContain('event.key === "Home"');
+      expect(source).toContain('event.key === "End"');
+    }
     expect(appSource).toContain("state.analysisGeneration");
   });
 });

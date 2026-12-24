@@ -2,22 +2,17 @@
 
 use std::path::PathBuf;
 
-use crate::native_f5::{run_f5_mel_diagnostic, NativeF5MelDiagnosticRequest};
+use crate::native_f5::{f5_controls, run_f5_mel_diagnostic, NativeF5MelDiagnosticRequest};
 use crate::native_vocos::{
     run_vocos_vocoder_diagnostic, NativeVocosMelInput, NativeVocosVocoderDiagnosticRequest,
 };
 
 use crate::output::{
-    SpeechSynthesisDiagnostic, SpeechSynthesisInferenceControlsReport,
-    SpeechSynthesisNativeDiagnostics, SpeechSynthesisOutput, SpeechSynthesisStatus,
+    SpeechSynthesisDiagnostic, SpeechSynthesisNativeDiagnostics, SpeechSynthesisOutput,
+    SpeechSynthesisStatus,
 };
 use crate::request::{PcmAudio, SpeechSynthesisRequest, TtsModelBundleSelection};
 use crate::text_chunking::{speech_synthesis_text_chunking_report, speech_synthesis_text_chunks};
-
-const DEFAULT_NATIVE_F5_STEPS: u32 = 32;
-const DEFAULT_NATIVE_F5_CFG_STRENGTH: f32 = 2.0;
-const DEFAULT_NATIVE_F5_SPEED: f32 = 1.0;
-const DEFAULT_NATIVE_F5_MAX_DURATION_SECONDS: f32 = 0.25;
 
 /// Trait implemented by concrete TTS providers.
 pub trait SpeechSynthesisProvider {
@@ -169,7 +164,7 @@ impl SpeechSynthesisProvider for NativeF5VocosSpeechSynthesisProvider {
             };
             let f5_output = run_f5_mel_diagnostic(&f5_request)?;
             selected_device = f5_output.device.selected.clone();
-            let diagnostics = native_diagnostics_from_reports(
+            let diagnostics = native_diagnostics_for_request(
                 request,
                 &selected_device,
                 f5_bundle_source,
@@ -210,7 +205,7 @@ impl SpeechSynthesisProvider for NativeF5VocosSpeechSynthesisProvider {
             let vocos_output = run_vocos_vocoder_diagnostic(&vocos_request)?;
             selected_device = vocos_output.device.selected.clone();
             if vocos_output.status != SpeechSynthesisStatus::Ready {
-                let diagnostics = native_diagnostics_from_reports(
+                let diagnostics = native_diagnostics_for_request(
                     request,
                     &selected_device,
                     f5_bundle_source,
@@ -230,7 +225,7 @@ impl SpeechSynthesisProvider for NativeF5VocosSpeechSynthesisProvider {
             output_diagnostics.extend(vocos_output.diagnostics);
         }
 
-        let diagnostics = native_diagnostics_from_reports(
+        let diagnostics = native_diagnostics_for_request(
             request,
             &selected_device,
             f5_bundle_source,
@@ -272,13 +267,7 @@ fn native_diagnostics_for_request(
         model_id,
         vocoder: vocoder.provider_id,
         vocoder_model_id: vocoder.model_id,
-        inference: SpeechSynthesisInferenceControlsReport::from_options(
-            &request.options,
-            DEFAULT_NATIVE_F5_STEPS,
-            DEFAULT_NATIVE_F5_CFG_STRENGTH,
-            DEFAULT_NATIVE_F5_SPEED,
-            DEFAULT_NATIVE_F5_MAX_DURATION_SECONDS,
-        ),
+        inference: f5_controls(&request.options),
         text_chunking: speech_synthesis_text_chunking_report(&request.text),
         runtime: native_runtime(),
         device: device.to_string(),
@@ -287,20 +276,6 @@ fn native_diagnostics_for_request(
         provider_bundle_source: provider_bundle_source.to_string(),
         vocoder_bundle_source: vocoder_bundle_source.to_string(),
     }
-}
-
-fn native_diagnostics_from_reports(
-    request: &SpeechSynthesisRequest,
-    device: &str,
-    provider_bundle_source: &str,
-    vocoder_bundle_source: &str,
-) -> SpeechSynthesisNativeDiagnostics {
-    native_diagnostics_for_request(
-        request,
-        device,
-        provider_bundle_source,
-        vocoder_bundle_source,
-    )
 }
 
 fn append_pcm_audio(target: &mut Option<PcmAudio>, next: PcmAudio) -> Result<(), String> {

@@ -24,6 +24,20 @@ pub struct SpeechSynthesisDiagnostic {
     pub help: Option<String>,
 }
 
+impl SpeechSynthesisDiagnostic {
+    pub(crate) fn new(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        help: Option<&str>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            help: help.map(str::to_string),
+        }
+    }
+}
+
 /// Result of a synthesis request.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]

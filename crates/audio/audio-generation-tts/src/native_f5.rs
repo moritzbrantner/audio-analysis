@@ -1,9 +1,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use model_runtime::{ModelBundleManifest, ModelFileRequest, ModelPreset, ModelTask};
+use model_runtime::{ModelFileRequest, ModelPreset, ModelTask};
 use serde::{Deserialize, Serialize};
 
+use crate::native_bundle::{required_preset_files, LocalBundle};
+use crate::native_device::{device_diagnostics, resolve_device, NativeTtsDeviceReport};
 use crate::{
     NativeTtsDevicePreference, SpeechSynthesisDiagnostic, SpeechSynthesisInferenceControlsReport,
     SpeechSynthesisOptions, SpeechSynthesisStatus,
@@ -41,21 +43,11 @@ pub struct NativeF5MelDiagnosticOutput {
     pub vocoder_required: bool,
     pub audio_generated: bool,
     pub controls: SpeechSynthesisInferenceControlsReport,
-    pub device: NativeF5DeviceReport,
+    pub device: NativeTtsDeviceReport,
     pub bundle: NativeF5BundleReport,
     #[serde(default)]
     pub mel: Option<NativeF5MelReport>,
     pub diagnostics: Vec<SpeechSynthesisDiagnostic>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct NativeF5DeviceReport {
-    pub preference: String,
-    pub selected: String,
-    pub cuda_active: bool,
-    pub candle_feature_enabled: bool,
-    pub cuda_feature_enabled: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -169,7 +161,7 @@ pub fn run_f5_mel_diagnostic(
             device,
             bundle_report,
             None,
-            vec![diagnostic(
+            vec![SpeechSynthesisDiagnostic::new(
                 "f5_checkpoint_unsupported",
                 format!(
                     "unsupported F5 diagnostic checkpoint `{}`; use `f5-tts-v1-base` or `f5-tts-base`",
@@ -187,7 +179,7 @@ pub fn run_f5_mel_diagnostic(
             device,
             bundle_report,
             None,
-            vec![diagnostic(
+            vec![SpeechSynthesisDiagnostic::new(
                 "f5_bundle_missing",
                 "F5 mel diagnostics require an explicit local `bundlePath`.".to_string(),
                 Some("Pass a side-effect-free local bundle containing config.json, vocab.txt, and model safetensors."),
@@ -202,7 +194,7 @@ pub fn run_f5_mel_diagnostic(
             device,
             bundle_report,
             None,
-            vec![diagnostic(
+            vec![SpeechSynthesisDiagnostic::new(
                 "f5_candle_feature_disabled",
                 "F5 mel diagnostics require the `candle` feature.".to_string(),
                 Some("Rebuild audio-generation-tts with `--features candle`; add `cuda` only when CUDA execution is required."),
@@ -219,7 +211,11 @@ pub fn run_f5_mel_diagnostic(
                 device,
                 bundle_report,
                 None,
-                vec![diagnostic("f5_bundle_invalid", message, None)],
+                vec![SpeechSynthesisDiagnostic::new(
+                    "f5_bundle_invalid",
+                    message,
+                    None,
+                )],
             ));
         }
     };
@@ -237,7 +233,11 @@ pub fn run_f5_mel_diagnostic(
                 device,
                 bundle_report,
                 None,
-                vec![diagnostic("f5_config_unsupported", message, None)],
+                vec![SpeechSynthesisDiagnostic::new(
+                    "f5_config_unsupported",
+                    message,
+                    None,
+                )],
             ));
         }
     };
@@ -252,7 +252,11 @@ pub fn run_f5_mel_diagnostic(
                 device,
                 bundle_report,
                 None,
-                vec![diagnostic("f5_vocab_invalid", message, None)],
+                vec![SpeechSynthesisDiagnostic::new(
+                    "f5_vocab_invalid",
+                    message,
+                    None,
+                )],
             ));
         }
     };
@@ -267,7 +271,11 @@ pub fn run_f5_mel_diagnostic(
                 device,
                 bundle_report,
                 None,
-                vec![diagnostic("f5_safetensors_invalid", message, None)],
+                vec![SpeechSynthesisDiagnostic::new(
+                    "f5_safetensors_invalid",
+                    message,
+                    None,
+                )],
             ));
         }
     };
@@ -283,7 +291,11 @@ pub fn run_f5_mel_diagnostic(
                 device,
                 bundle_report,
                 None,
-                vec![diagnostic("f5_mel_generation_failed", message, None)],
+                vec![SpeechSynthesisDiagnostic::new(
+                    "f5_mel_generation_failed",
+                    message,
+                    None,
+                )],
             ));
         }
     };
@@ -318,23 +330,14 @@ fn f5_model_preset(model_id: &str) -> Option<ModelPreset> {
 
 fn required_files_for_preset(preset: ModelPreset) -> Vec<String> {
     let mut files = vec!["config.json".to_string()];
-    files.extend(
-        preset
-            .spec()
-            .files
-            .into_iter()
-            .filter_map(|file| match file {
-                ModelFileRequest::Required(path) => Some(path),
-                ModelFileRequest::Optional(_) | ModelFileRequest::FirstAvailable(_) => None,
-            }),
-    );
+    files.extend(required_preset_files(preset));
     files
 }
 
 fn output(
     status: SpeechSynthesisStatus,
     request: &NativeF5MelDiagnosticRequest,
-    device: NativeF5DeviceReport,
+    device: NativeTtsDeviceReport,
     bundle: NativeF5BundleReport,
     mel: Option<NativeF5MelReport>,
     diagnostics: Vec<SpeechSynthesisDiagnostic>,
@@ -355,7 +358,9 @@ fn output(
     }
 }
 
-fn f5_controls(options: &SpeechSynthesisOptions) -> SpeechSynthesisInferenceControlsReport {
+pub(crate) fn f5_controls(
+    options: &SpeechSynthesisOptions,
+) -> SpeechSynthesisInferenceControlsReport {
     SpeechSynthesisInferenceControlsReport::from_options(
         options,
         DEFAULT_STEPS,
@@ -365,84 +370,8 @@ fn f5_controls(options: &SpeechSynthesisOptions) -> SpeechSynthesisInferenceCont
     )
 }
 
-fn diagnostic(
-    code: impl Into<String>,
-    message: impl Into<String>,
-    help: Option<&str>,
-) -> SpeechSynthesisDiagnostic {
-    SpeechSynthesisDiagnostic {
-        code: code.into(),
-        message: message.into(),
-        help: help.map(str::to_string),
-    }
-}
-
-fn resolve_device(preference: NativeTtsDevicePreference) -> NativeF5DeviceReport {
-    let selected = match preference {
-        NativeTtsDevicePreference::Cpu => "cpu".to_string(),
-        NativeTtsDevicePreference::Cuda if cfg!(feature = "cuda") && cuda_available() => {
-            "cuda:0".to_string()
-        }
-        NativeTtsDevicePreference::Cuda => "unavailable".to_string(),
-        NativeTtsDevicePreference::Auto if cfg!(feature = "cuda") && cuda_available() => {
-            "cuda:0".to_string()
-        }
-        NativeTtsDevicePreference::Auto => "cpu".to_string(),
-    };
-    NativeF5DeviceReport {
-        preference: preference.as_str().to_string(),
-        cuda_active: selected.starts_with("cuda:"),
-        selected,
-        candle_feature_enabled: cfg!(feature = "candle"),
-        cuda_feature_enabled: cfg!(feature = "cuda"),
-    }
-}
-
-#[cfg(feature = "cuda")]
-fn cuda_available() -> bool {
-    candle_core::Device::new_cuda(0).is_ok()
-}
-
-#[cfg(not(feature = "cuda"))]
-fn cuda_available() -> bool {
-    false
-}
-
-fn device_diagnostics(device: &NativeF5DeviceReport) -> Vec<SpeechSynthesisDiagnostic> {
-    match (device.preference.as_str(), device.selected.as_str()) {
-        ("auto", "cpu") if device.cuda_feature_enabled => vec![diagnostic(
-            "native_tts_cpu_fallback",
-            "CUDA-preferred auto device selection fell back to CPU because CUDA was unavailable."
-                .to_string(),
-            Some("Use provider.device = `cuda` to require CUDA, or keep `auto` for CPU fallback."),
-        )],
-        ("auto", "cpu") => vec![diagnostic(
-            "native_tts_cpu_fallback",
-            "Auto device selection used CPU because this build does not enable CUDA.".to_string(),
-            Some("Rebuild with `--features cuda` to prefer CUDA when hardware is available."),
-        )],
-        ("cuda", "unavailable") => vec![diagnostic(
-            "native_tts_cuda_unavailable",
-            "CUDA was requested but is unavailable to this native TTS build.".to_string(),
-            Some("Rebuild with `--features cuda` on a CUDA-capable host, or request `cpu`/`auto`."),
-        )],
-        _ => Vec::new(),
-    }
-}
-
 fn resolve_f5_bundle(bundle: &Path, preset: ModelPreset) -> Result<ResolvedF5Bundle, String> {
-    if !bundle.exists() {
-        return Err(format!(
-            "F5 bundle path `{}` does not exist",
-            bundle.display()
-        ));
-    }
-    if !bundle.is_dir() {
-        return Err(format!(
-            "F5 bundle path `{}` must be a directory",
-            bundle.display()
-        ));
-    }
+    let files = LocalBundle::open("F5", bundle)?;
     let spec = preset.spec();
     if spec.task != ModelTask::SpeakerConditionedTts {
         return Err(format!(
@@ -450,7 +379,6 @@ fn resolve_f5_bundle(bundle: &Path, preset: ModelPreset) -> Result<ResolvedF5Bun
             spec.name
         ));
     }
-    let manifest = load_manifest(bundle)?;
     let required_files = required_files_for_preset(preset);
     let safetensors_remote = spec
         .files
@@ -472,7 +400,9 @@ fn resolve_f5_bundle(bundle: &Path, preset: ModelPreset) -> Result<ResolvedF5Bun
         .ok_or_else(|| format!("F5 preset `{}` does not declare vocab.txt", spec.name))?;
     let config_remotes = config_remote_candidates(safetensors_remote);
 
-    let config = resolve_first_existing_bundle_file(bundle, manifest.as_ref(), &config_remotes)
+    let config = config_remotes
+        .iter()
+        .find_map(|remote_path| files.file(remote_path).ok())
         .ok_or_else(|| {
             format!(
                 "F5 bundle `{}` is missing config.json; searched {}",
@@ -480,32 +410,13 @@ fn resolve_f5_bundle(bundle: &Path, preset: ModelPreset) -> Result<ResolvedF5Bun
                 config_remotes.join(", ")
             )
         })?;
-    let vocab = resolve_bundle_file(bundle, manifest.as_ref(), vocab_remote)?;
-    let safetensors = resolve_bundle_file(bundle, manifest.as_ref(), safetensors_remote)?;
+    let vocab = files.file(vocab_remote)?;
+    let safetensors = files.file(safetensors_remote)?;
     Ok(ResolvedF5Bundle {
         config,
         vocab,
         safetensors,
         required_files,
-    })
-}
-
-fn load_manifest(bundle: &Path) -> Result<Option<ModelBundleManifest>, String> {
-    let manifest_path = bundle.join("manifest.json");
-    if !manifest_path.exists() {
-        return Ok(None);
-    }
-    let raw = fs::read_to_string(&manifest_path).map_err(|error| {
-        format!(
-            "failed to read model bundle manifest `{}`: {error}",
-            manifest_path.display()
-        )
-    })?;
-    serde_json::from_str(&raw).map(Some).map_err(|error| {
-        format!(
-            "failed to parse model bundle manifest `{}`: {error}",
-            manifest_path.display()
-        )
     })
 }
 
@@ -518,41 +429,6 @@ fn config_remote_candidates(safetensors_remote: &str) -> Vec<String> {
         }
     }
     candidates
-}
-
-fn resolve_first_existing_bundle_file(
-    bundle: &Path,
-    manifest: Option<&ModelBundleManifest>,
-    remote_paths: &[String],
-) -> Option<PathBuf> {
-    remote_paths
-        .iter()
-        .find_map(|remote_path| resolve_bundle_file(bundle, manifest, remote_path).ok())
-}
-
-fn resolve_bundle_file(
-    bundle: &Path,
-    manifest: Option<&ModelBundleManifest>,
-    remote_path: &str,
-) -> Result<PathBuf, String> {
-    if let Some(file) = manifest.and_then(|manifest| manifest.files.get(remote_path)) {
-        let path = bundle.join(&file.local_path);
-        if path.exists() {
-            return Ok(path);
-        }
-    }
-    for path in [
-        bundle.join(remote_path),
-        bundle.join("files").join(remote_path),
-    ] {
-        if path.exists() {
-            return Ok(path);
-        }
-    }
-    Err(format!(
-        "F5 bundle `{}` is missing required file `{remote_path}`",
-        bundle.display()
-    ))
 }
 
 fn load_config(path: &Path) -> Result<NativeF5ConfigReport, String> {
@@ -660,7 +536,7 @@ fn load_safetensors_report(_path: &Path) -> Result<SafetensorsReport, String> {
 fn build_mel_report(
     request: &NativeF5MelDiagnosticRequest,
     config: &NativeF5ConfigReport,
-    device: &NativeF5DeviceReport,
+    device: &NativeTtsDeviceReport,
 ) -> Result<NativeF5MelReport, String> {
     let candle_device = match device.selected.as_str() {
         "cpu" | "cuda-if-available" => candle_core::Device::Cpu,
@@ -707,7 +583,7 @@ fn build_mel_report(
 fn build_mel_report(
     _request: &NativeF5MelDiagnosticRequest,
     _config: &NativeF5ConfigReport,
-    _device: &NativeF5DeviceReport,
+    _device: &NativeTtsDeviceReport,
 ) -> Result<NativeF5MelReport, String> {
     Err("F5 mel generation requires the `candle` feature".to_string())
 }

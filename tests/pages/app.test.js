@@ -2,7 +2,23 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 
-const appSource = readFileSync(new URL("../../site/app.js", import.meta.url), "utf8");
+// The vm context runs classic scripts, so app.js and the modules it imports run as one source.
+const appSource = [
+  "format.js",
+  "page-support.js",
+  "signal-statistics.js",
+  "findings.js",
+  "example-audio.js",
+  "whole-track-analysis.js",
+  "inspector-state.js",
+  "waveform-view.js",
+  "spectral-timeline.js",
+  "report-view.js",
+  "app.js",
+]
+  .map((name) => readFileSync(new URL(`../../site/${name}`, import.meta.url), "utf8"))
+  .map((source) => source.replace(/^import [^;]*;\n/gm, "").replace(/^export /gm, ""))
+  .join("\n");
 
 function makeCanvasContext() {
   const moveToCalls = [];

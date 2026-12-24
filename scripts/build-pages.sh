@@ -19,15 +19,9 @@ bash "$ROOT_DIR/packages/audio-analysis-fourier-wasm/scripts/build-wasm.sh"
 bash "$ROOT_DIR/packages/audio-analysis-pitch-wasm/scripts/build-wasm.sh"
 bash "$ROOT_DIR/packages/audio-analysis-rhythm-wasm/scripts/build-wasm.sh"
 
-node --check "$ROOT_DIR/site/app.js"
-node --check "$ROOT_DIR/site/song-analysis.js"
-node --check "$ROOT_DIR/site/analysis-player.js"
-node --check "$ROOT_DIR/site/waveform-overlay.js"
-node --check "$ROOT_DIR/site/whole-track-analysis.js"
-node --check "$ROOT_DIR/site/whole-track-worker.js"
-node --check "$ROOT_DIR/site/waveform-viewport.js"
-node --check "$ROOT_DIR/site/waveform-peaks.js"
-node --check "$ROOT_DIR/site/waveform-peaks-worker.js"
+for script in "$ROOT_DIR"/site/*.js; do
+  node --check "$script"
+done
 python3 -m json.tool "$ROOT_DIR/site/analysis-capabilities.json" >/dev/null
 
 rm -rf "$OUTPUT_DIR"

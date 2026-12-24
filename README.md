@@ -183,6 +183,8 @@ bash scripts/check-cuda.sh
 
 That check covers the transcription and TTS CUDA paths plus their transport adapters. CPU CI does not claim CUDA evidence.
 
+Environment variables and server addresses are listed in [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+
 ## Package-shape direction
 
 Do not multiply transports by creating another CLI/server/WASM/app package for every library. New behavior belongs in the capability libraries first. Existing adapter shells remain until consumer evidence shows that they can be removed or replaced without losing a real deployment boundary.

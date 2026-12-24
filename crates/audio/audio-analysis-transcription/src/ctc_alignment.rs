@@ -1,41 +1,17 @@
-#[cfg(test)]
-use crate::ctc::{
-    backtrack_ctc, build_ctc_trellis, tokens_to_segment_words, tokens_to_words, CtcAlignedToken,
-};
-use std::path::{Path, PathBuf};
+//! Forced alignment with a Wav2Vec2 CTC model: model lookup, validation and the response.
+
+#[cfg(feature = "model-bundles")]
+use std::path::Path;
+use std::path::PathBuf;
 
 use media_core::Result;
 
+use crate::hugging_face;
 use crate::native_audio::validate_loaded_audio;
 use crate::{
-    invalid_request, setup_error, AlignedWord, AlignmentOptions, AlignmentRequest,
-    AlignmentResponse, NoopTranscriptionPipelineObserver, TranscriptionPipelineEvent,
-    TranscriptionPipelineObserver,
+    invalid_request, setup_error, AlignmentOptions, AlignmentRequest, AlignmentResponse,
+    TranscriptionPipelineEvent, TranscriptionPipelineObserver,
 };
-
-#[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)]
-pub(crate) struct CtcEmissionFrame {
-    pub log_probs: Vec<f32>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)]
-pub(crate) struct CtcAlignedWord {
-    pub text: String,
-    pub start_seconds: f64,
-    pub end_seconds: f64,
-    pub confidence: Option<f32>,
-}
-
-#[allow(dead_code)]
-pub(crate) fn align(
-    options: &AlignmentOptions,
-    request: AlignmentRequest,
-) -> Result<AlignmentResponse> {
-    let mut observer = NoopTranscriptionPipelineObserver;
-    align_with_observer(options, request, &mut observer)
-}
 
 pub(crate) fn align_with_observer(
     options: &AlignmentOptions,
@@ -121,7 +97,7 @@ pub(crate) fn resolve_alignment_model(
 ) -> Result<ResolvedAlignmentModel> {
     let model_id = canonical_alignment_model_id(requested_model_id)?;
     if let Some(bundle) = &options.model_bundle {
-        crate::native_wav2vec2::resolve_wav2vec2_bundle_paths(bundle)?;
+        crate::native_wav2vec2_bundle::resolve_wav2vec2_bundle_paths(bundle)?;
         return Ok(ResolvedAlignmentModel {
             model_id,
             bundle: bundle.clone(),
@@ -132,10 +108,20 @@ pub(crate) fn resolve_alignment_model(
     #[cfg(feature = "model-bundles")]
     {
         let required = required_alignment_files();
+        let missing_model_error = |source: Option<&dyn std::fmt::Display>| {
+            hugging_face::missing_model_error(
+                "alignment model",
+                &model_id,
+                &required,
+                options.model_dir.as_deref(),
+                options.model_cache_only,
+                source,
+            )
+        };
         if options.model_cache_only {
             let bundle = resolve_cached_alignment_model(&model_id, options.model_dir.as_deref())
-                .ok_or_else(|| missing_alignment_model_error(&model_id, options, &required))?;
-            crate::native_wav2vec2::resolve_wav2vec2_bundle_paths(&bundle)?;
+                .ok_or_else(|| missing_model_error(None))?;
+            crate::native_wav2vec2_bundle::resolve_wav2vec2_bundle_paths(&bundle)?;
             return Ok(ResolvedAlignmentModel {
                 model_id,
                 bundle,
@@ -143,15 +129,10 @@ pub(crate) fn resolve_alignment_model(
             });
         }
 
-        let mut downloader = model_runtime::HuggingFaceDownloader::new().progress(false);
-        if let Some(model_dir) = &options.model_dir {
-            downloader = downloader.cache_dir(model_dir.clone());
-        }
+        let downloader = hugging_face::downloader(options.model_dir.as_deref());
         let downloaded = downloader
             .download(&alignment_model_spec(&model_id))
-            .map_err(|error| {
-                missing_alignment_model_error_with_source(&model_id, options, &required, error)
-            })?;
+            .map_err(|error| missing_model_error(Some(&error)))?;
         let bundle = downloaded
             .model_dir()
             .map(Path::to_path_buf)
@@ -180,18 +161,14 @@ fn canonical_alignment_model_id(value: &str) -> Result<String> {
         "WAV2VEC2_ASR_BASE_960H" | "facebook/wav2vec2-base-960h" => {
             Ok("facebook/wav2vec2-base-960h".to_string())
         }
-        other if looks_like_hf_repo_id(other) => Ok(other.to_string()),
+        other if hugging_face::is_repo_id(other) => Ok(other.to_string()),
         other => Err(crate::unsupported_runtime(format!(
             "unsupported alignment model alias `{other}`; pass a Hugging Face repo ID with a safetensors Wav2Vec2ForCTC layout or WAV2VEC2_ASR_BASE_960H"
         ))),
     }
 }
 
-fn looks_like_hf_repo_id(value: &str) -> bool {
-    let mut parts = value.split('/');
-    matches!((parts.next(), parts.next(), parts.next()), (Some(owner), Some(repo), None) if !owner.is_empty() && !repo.is_empty())
-}
-
+#[cfg(feature = "model-bundles")]
 fn required_alignment_files() -> Vec<&'static str> {
     vec![
         "config.json",
@@ -199,41 +176,6 @@ fn required_alignment_files() -> Vec<&'static str> {
         "tokenizer.json or vocab.json",
         "model.safetensors",
     ]
-}
-
-fn missing_alignment_model_error(
-    model_id: &str,
-    options: &AlignmentOptions,
-    required: &[&str],
-) -> media_core::DetectError {
-    setup_error(format!(
-        "failed to resolve alignment model `{model_id}`; required files: {}; --model-dir={}; cache-only={}",
-        required.join(", "),
-        options
-            .model_dir
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "<default huggingface cache>".to_string()),
-        options.model_cache_only
-    ))
-}
-
-fn missing_alignment_model_error_with_source(
-    model_id: &str,
-    options: &AlignmentOptions,
-    required: &[&str],
-    source: impl std::fmt::Display,
-) -> media_core::DetectError {
-    setup_error(format!(
-        "failed to resolve alignment model `{model_id}`; required files: {}; --model-dir={}; cache-only={}: {source}",
-        required.join(", "),
-        options
-            .model_dir
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "<default huggingface cache>".to_string()),
-        options.model_cache_only
-    ))
 }
 
 #[cfg(feature = "model-bundles")]
@@ -255,61 +197,9 @@ fn alignment_model_spec(model_id: &str) -> model_runtime::HuggingFaceModelSpec {
 fn resolve_cached_alignment_model(model_id: &str, model_dir: Option<&Path>) -> Option<PathBuf> {
     crate::model_cache::model_dir_candidates(model_dir, model_id)
         .into_iter()
-        .find(|candidate| crate::native_wav2vec2::resolve_wav2vec2_bundle_paths(candidate).is_ok())
-}
-
-#[allow(dead_code)]
-fn deterministic_words_from_transcript(request: &AlignmentRequest) -> Result<Vec<AlignedWord>> {
-    let mut aligned = Vec::new();
-    let duration = request.audio.duration_seconds();
-    for segment in &request.transcript.segments {
-        let segment_start = segment.start_seconds().unwrap_or(0.0);
-        let segment_end = segment.end_seconds().unwrap_or(duration);
-        if segment_end < segment_start {
-            return Err(invalid_request("transcript segment has invalid timing"));
-        }
-        let words = if segment.words().is_empty() {
-            segment
-                .text
-                .split_whitespace()
-                .map(|word| word.trim().to_string())
-                .filter(|word| !word.is_empty())
-                .collect::<Vec<_>>()
-        } else {
-            segment
-                .words()
-                .iter()
-                .map(|word| word.text.trim().to_string())
-                .collect::<Vec<_>>()
-        };
-        if words.is_empty() {
-            continue;
-        }
-        let width = (segment_end - segment_start) / words.len() as f64;
-        for (word_index, word) in words.iter().enumerate() {
-            let contract_word = segment.words().get(word_index);
-            let start_seconds = contract_word
-                .and_then(|word| word.start_seconds())
-                .unwrap_or(segment_start + word_index as f64 * width)
-                .clamp(segment_start, segment_end);
-            let end_seconds = contract_word
-                .and_then(|word| word.end_seconds())
-                .unwrap_or((start_seconds + width).min(segment_end))
-                .clamp(segment_start, segment_end)
-                .max(start_seconds);
-            aligned.push(AlignedWord {
-                segment_index: segment.index,
-                word_index,
-                text: word.clone(),
-                start_seconds,
-                end_seconds,
-                confidence: contract_word
-                    .and_then(|word| word.confidence())
-                    .or(Some(1.0)),
-            });
-        }
-    }
-    Ok(aligned)
+        .find(|candidate| {
+            crate::native_wav2vec2_bundle::resolve_wav2vec2_bundle_paths(candidate).is_ok()
+        })
 }
 
 fn validate_transcript_ranges(request: &AlignmentRequest) -> Result<()> {
@@ -335,12 +225,20 @@ fn validate_transcript_ranges(request: &AlignmentRequest) -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ctc::{
+        backtrack_ctc, build_ctc_trellis, tokens_to_segment_words, tokens_to_words, CtcAlignedToken,
+    };
+    use crate::NoopTranscriptionPipelineObserver;
     use media_core::TranscriptSegmentContract;
     use std::path::Path;
+
+    fn align(options: &AlignmentOptions, request: AlignmentRequest) -> Result<AlignmentResponse> {
+        let mut observer = NoopTranscriptionPipelineObserver;
+        align_with_observer(options, request, &mut observer)
+    }
 
     #[test]
     fn ctc_trellis_aligns_known_token_sequence() {

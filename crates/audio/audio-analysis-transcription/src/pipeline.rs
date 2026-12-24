@@ -1,6 +1,28 @@
 //! Pipeline request, events, observer, response and the provider-agnostic run functions.
 
-use crate::*;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use media_core::{Result, TranscriptionContract};
+use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "diarization")]
+use crate::NativeSpeakerDiarizationProvider;
+#[cfg(feature = "audio-io")]
+use crate::SelectedMediaTranscriptionError;
+use crate::{
+    apply_alignment_chars, apply_alignment_words, diagnostic_usize, diarization_diagnostics,
+    diarization_progress_provider, diarization_speaker_count,
+    extend_missing_candle_batch_diagnostics, invalid_request, model_output_mismatch,
+    normalize_transcription_contract, offset_chunk_local_segments, order_segments_chronologically,
+    setup_error, validate_candle_batch_options, validate_diarization_options, AlignmentOptions,
+    AlignmentRequest, AlignmentSummary, AsrRequest, AsrSpeechEvidence, AudioTranscriptionProvider,
+    CandleWhisperOptions, CandleWhisperTranscriber, CtcForcedAligner, DiarizationOptions,
+    EnergyVoiceActivityDetector, ForcedAlignmentProvider, LoadedAudio, SpeakerDiarizationResponse,
+    SpeechSpan, TranscriptDiarizationProvider, TranscriptionOutputOptions, TranscriptionVadOptions,
+    VadResponse, VoiceActivityDetector, WhisperCppProviderOptions, WhisperCppTranscriber,
+    WhisperXCommandOptions, WhisperXCommandTranscriber,
+};
 
 /// Request for an audio/video-to-text transcription pipeline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -842,4 +864,79 @@ pub(crate) fn validate_task_options_for_request(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_whisperx_vad_chunks_matches_expected_boundaries() {
+        let merged = merge_whisperx_vad_chunks(
+            vec![
+                SpeechSpan::new(0.0, 4.0, 0.5).unwrap(),
+                SpeechSpan::new(4.2, 8.0, 0.6).unwrap(),
+                SpeechSpan::new(8.2, 11.0, 0.7).unwrap(),
+            ],
+            7.0,
+        )
+        .expect("merge");
+
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].start_seconds, 0.0);
+        assert_eq!(merged[0].end_seconds, 4.0);
+        assert_eq!(merged[1].start_seconds, 4.2);
+        assert_eq!(merged[1].end_seconds, 11.0);
+        assert_eq!(merged[1].score, 0.7);
+    }
+
+    #[test]
+    fn merge_whisperx_vad_chunks_accepts_empty_input() {
+        let merged = merge_whisperx_vad_chunks(Vec::new(), 30.0).expect("merge");
+
+        assert!(merged.is_empty());
+    }
+
+    #[test]
+    fn merge_whisperx_vad_chunks_ignores_silero_onset_and_offset() {
+        let segments = vec![
+            SpeechSpan::new(0.0, 4.0, 0.5).unwrap(),
+            SpeechSpan::new(4.2, 8.0, 0.6).unwrap(),
+            SpeechSpan::new(8.2, 11.0, 0.7).unwrap(),
+        ];
+
+        let default = merge_with_whisperx_silero_args(segments.clone(), 7.0, 0.5, Some(0.363))
+            .expect("default merge");
+        let changed =
+            merge_with_whisperx_silero_args(segments, 7.0, 0.9, Some(0.01)).expect("changed merge");
+
+        assert_eq!(default, changed);
+    }
+
+    #[test]
+    fn merge_whisperx_vad_chunks_starts_new_chunk_only_after_progress() {
+        let merged = merge_whisperx_vad_chunks(
+            vec![
+                SpeechSpan::new(0.0, 10.0, 0.5).unwrap(),
+                SpeechSpan::new(10.0, 11.0, 0.6).unwrap(),
+            ],
+            5.0,
+        )
+        .expect("merge");
+
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].start_seconds, 0.0);
+        assert_eq!(merged[0].end_seconds, 10.0);
+        assert_eq!(merged[1].start_seconds, 10.0);
+        assert_eq!(merged[1].end_seconds, 11.0);
+    }
+
+    fn merge_with_whisperx_silero_args(
+        segments: Vec<SpeechSpan>,
+        chunk_size: f64,
+        _onset: f32,
+        _offset: Option<f32>,
+    ) -> Result<Vec<SpeechSpan>> {
+        merge_whisperx_vad_chunks(segments, chunk_size)
+    }
 }

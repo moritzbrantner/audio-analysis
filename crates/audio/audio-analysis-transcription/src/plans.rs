@@ -1,6 +1,6 @@
 //! Static transcription provider plans.
 
-use crate::*;
+use crate::TranscriptionProviderPlan;
 
 /// Returns provider plans.
 pub fn transcription_provider_plans() -> Vec<TranscriptionProviderPlan> {

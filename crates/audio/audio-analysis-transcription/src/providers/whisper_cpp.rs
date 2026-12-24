@@ -1,6 +1,15 @@
 //! whisper.cpp compatibility provider.
 
-use crate::*;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use media_core::{DetectError, Result, TranscriptSegmentContract, TranscriptionContract};
+
+use crate::{
+    normalize_transcription_contract, sanitize_confidence, setup_error, unsupported_runtime,
+    AsrRequest, AsrResponse, AudioTranscriptionProvider, NativeWhisperCppTranscriber,
+    WhisperCppConfig, WhisperCppProgressEvent, WhisperCppProviderOptions,
+};
 
 /// Runs the compatibility whisper.cpp file adapter and returns the text-owned
 /// transcript document contract.

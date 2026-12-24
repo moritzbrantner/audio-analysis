@@ -1,6 +1,20 @@
 //! Reusable native transcription runner.
 
-use crate::*;
+use media_core::Result;
+use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "diarization")]
+use crate::NativeSpeakerDiarizationProvider;
+use crate::{
+    invalid_request, run_transcription_pipeline_with_observer, AlignmentOptions,
+    AudioTranscriptionProvider, CandleWhisperOptions, CtcForcedAligner, DiarizationOptions,
+    EnergyVoiceActivityDetector, ForcedAlignmentProvider, ReusableCandleWhisperTranscriber,
+    TranscriptDiarizationProvider, TranscriptionPipelineObserver, TranscriptionPipelineRequest,
+    TranscriptionPipelineResponse, TranscriptionProviderSelection, TranscriptionVadOptions,
+    VoiceActivityDetector, WhisperCppTranscriber,
+};
+#[cfg(feature = "audio-io")]
+use crate::{predecode_selected_media_request, SelectedMediaTranscriptionError};
 
 /// Native runner configuration for repeated finite transcription requests.
 ///

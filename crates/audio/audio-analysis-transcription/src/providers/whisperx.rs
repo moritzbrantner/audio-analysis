@@ -1,6 +1,17 @@
 //! External WhisperX command provider.
 
-use crate::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use media_core::{DetectError, Result};
+
+use crate::{
+    import_whisperx_json, invalid_request, model_output_mismatch, setup_error, timeout_error,
+    SpeechSpan, TranscriptionArtifact, TranscriptionPipelineRequest, TranscriptionPipelineResponse,
+    TranscriptionProviderSelection, TranscriptionTask, WhisperXCommandOptions,
+};
 
 /// External command provider for Python WhisperX.
 #[derive(Debug, Clone, Default)]

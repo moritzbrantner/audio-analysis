@@ -2,12 +2,15 @@ use std::path::Path;
 
 use media_core::{DetectError, Result};
 
-use crate::{
-    invalid_request, normalize_samples_source, resample_to_16khz, LoadedAudio, TranscriptionSource,
+use rubato::{
+    audioadapter_buffers::direct::InterleavedSlice, Fft, FixedSync, Resampler, WindowFunction,
 };
 
+use crate::{invalid_request, LoadedAudio, TranscriptionSource};
+
+/// How the input was decoded. Only the tests read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct NativeDecodeDiagnostics {
     pub decode_route: &'static str,
     pub source_path_extension: Option<String>,
@@ -43,7 +46,6 @@ pub(crate) fn mono_16khz_from_selected_media(
     .map_err(audio_analysis_io::AudioIoError::from)
 }
 
-#[allow(dead_code)]
 pub(crate) fn mono_16khz_from_source_with_diagnostics(
     source: &TranscriptionSource,
 ) -> Result<(LoadedAudio, NativeDecodeDiagnostics)> {
@@ -277,6 +279,95 @@ fn read_int_samples(
             "unsupported integer WAV bit depth {bits_per_sample}"
         ))),
     }
+}
+
+fn normalize_samples_source(
+    samples: &[f32],
+    sample_rate: u32,
+    channels: u16,
+    source: Option<String>,
+) -> Result<LoadedAudio> {
+    if sample_rate == 0 || channels == 0 {
+        return Err(DetectError::InvalidAudioFormat {
+            sample_rate,
+            channels,
+        });
+    }
+    if samples.is_empty() {
+        return Err(invalid_request("empty audio"));
+    }
+    if !samples.len().is_multiple_of(channels as usize) {
+        return Err(invalid_request(
+            "sample count must contain complete interleaved frames",
+        ));
+    }
+    if samples.iter().any(|sample| !sample.is_finite()) {
+        return Err(invalid_request("audio samples must be finite"));
+    }
+    let mono = if channels == 1 {
+        samples.to_vec()
+    } else {
+        samples
+            .chunks_exact(channels as usize)
+            .map(|frame| frame.iter().sum::<f32>() / channels as f32)
+            .collect::<Vec<_>>()
+    };
+    let samples = if sample_rate == 16_000 {
+        mono
+    } else {
+        resample_to_16khz(&mono, sample_rate)?
+    };
+    Ok(LoadedAudio {
+        samples,
+        sample_rate: 16_000,
+        channels: 1,
+        source,
+    })
+}
+
+/// Converts mono audio to 16 kHz, filtering out content the lower rate cannot
+/// hold so that it does not alias into the speech band. Adds no delay.
+fn resample_to_16khz(samples: &[f32], from_rate: u32) -> Result<Vec<f32>> {
+    // Least input frames per FFT block: flat to 7.4 kHz from 48 kHz input.
+    const MIN_BLOCK_FRAMES: usize = 1024;
+    // Block size grows with the rate when it shares no factor with 16 kHz.
+    const MAX_RATE: u32 = 1_000_000;
+    if from_rate > MAX_RATE {
+        return Err(invalid_request(format!(
+            "unsupported sample rate {from_rate} Hz; expected at most {MAX_RATE} Hz"
+        )));
+    }
+    let (mut divisor, mut remainder) = (from_rate as usize, 16_000);
+    while remainder != 0 {
+        (divisor, remainder) = (remainder, divisor % remainder);
+    }
+    // Blocks hold whole periods of the rate ratio. An even count keeps half a
+    // block, the filter delay that gets trimmed, a whole number of samples.
+    let unit = from_rate as usize / divisor;
+    let block_frames = unit * MIN_BLOCK_FRAMES.div_ceil(unit).next_multiple_of(2);
+    let resample_error =
+        |error: &dyn std::fmt::Display| invalid_request(format!("failed to resample: {error}"));
+    let mut resampler = Fft::<f32>::new_custom(
+        from_rate as usize,
+        16_000,
+        block_frames,
+        1,
+        1,
+        WindowFunction::BlackmanHarris2,
+        FixedSync::Both,
+    )
+    .map_err(|error| resample_error(&error))?;
+    let input =
+        InterleavedSlice::new(samples, 1, samples.len()).map_err(|error| resample_error(&error))?;
+    let mut output = resampler
+        .process_all(&input, samples.len(), None)
+        .map_err(|error| resample_error(&error))?
+        .take_data();
+    let output_len = (samples.len() as f64 * 16_000.0 / f64::from(from_rate))
+        .round()
+        .max(1.0) as usize;
+    output.resize(output_len, 0.0);
+    Ok(output)
 }
 
 pub(crate) fn validate_loaded_audio(audio: &LoadedAudio) -> Result<()> {

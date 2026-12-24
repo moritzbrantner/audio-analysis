@@ -1,6 +1,6 @@
 //! Model and bundle resolution, Q8 bundle validation and setup diagnostics.
 
-use crate::{setup_error, CandleWhisperComputeType, CandleWhisperOptions};
+use crate::{hugging_face, setup_error, CandleWhisperComputeType, CandleWhisperOptions};
 use candle_core::quantized::{gguf_file, GgmlDType};
 use candle_transformers::models::whisper;
 use media_core::Result;
@@ -43,7 +43,7 @@ pub(crate) struct ResolvedWhisperModel {
     pub(super) source: &'static str,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn resolve_whisper_model(
     options: &CandleWhisperOptions,
     requested_model_id: &str,
@@ -115,9 +115,19 @@ pub(crate) fn resolve_whisper_resources(
 
     #[cfg(feature = "model-bundles")]
     {
+        let missing_model_error = |source: Option<&dyn std::fmt::Display>| {
+            hugging_face::missing_model_error(
+                "native Candle Whisper model",
+                &model_id,
+                CandleWhisperComputeType::Automatic.required_bundle_files(),
+                options.model_dir.as_deref(),
+                options.model_cache_only,
+                source,
+            )
+        };
         if options.model_cache_only {
             let bundle = resolve_cached_whisper_model(&model_id, options.model_dir.as_deref())
-                .ok_or_else(|| missing_whisper_model_error(&model_id, options))?;
+                .ok_or_else(|| missing_model_error(None))?;
             observe(WhisperModelResolutionEvent::ResolutionEnd {
                 source: "hugging-face-cache",
             })?;
@@ -128,15 +138,12 @@ pub(crate) fn resolve_whisper_resources(
             });
         }
 
-        let mut downloader = model_runtime::HuggingFaceDownloader::new().progress(false);
-        if let Some(model_dir) = &options.model_dir {
-            downloader = downloader.cache_dir(model_dir.clone());
-        }
+        let downloader = hugging_face::downloader(options.model_dir.as_deref());
         observe(WhisperModelResolutionEvent::DownloadStart)?;
         let download_started = std::time::Instant::now();
         let downloaded = downloader
             .download(&whisper_model_spec(&model_id))
-            .map_err(|error| missing_whisper_model_error_with_source(&model_id, options, error))?;
+            .map_err(|error| missing_model_error(Some(&error)))?;
         observe(WhisperModelResolutionEvent::DownloadEnd {
             duration_seconds: download_started.elapsed().as_secs_f64(),
         })?;
@@ -181,16 +188,11 @@ pub(super) fn canonical_whisper_model_id(value: &str) -> Result<String> {
         "large-v2" => Ok("openai/whisper-large-v2".to_string()),
         "large-v3" => Ok("openai/whisper-large-v3".to_string()),
         "large-v3-turbo" => Ok("openai/whisper-large-v3-turbo".to_string()),
-        other if looks_like_hf_repo_id(other) => Ok(other.to_string()),
+        other if hugging_face::is_repo_id(other) => Ok(other.to_string()),
         other => Err(setup_error(format!(
             "unsupported native Candle Whisper model alias `{other}`; native Candle Whisper requires a supported Whisper alias, a Hugging Face repo ID with Candle-compatible files, or --whisper-bundle"
         ))),
     }
-}
-
-fn looks_like_hf_repo_id(value: &str) -> bool {
-    let mut parts = value.split('/');
-    matches!((parts.next(), parts.next(), parts.next()), (Some(owner), Some(repo), None) if !owner.is_empty() && !repo.is_empty())
 }
 
 #[cfg(feature = "model-bundles")]
@@ -216,45 +218,6 @@ pub(super) fn whisper_model_spec(model_id: &str) -> model_runtime::HuggingFaceMo
         .map(model_runtime::ModelFileRequest::required)
         .collect();
     spec
-}
-
-#[cfg(feature = "model-bundles")]
-fn missing_whisper_model_error(
-    model_id: &str,
-    options: &CandleWhisperOptions,
-) -> media_core::DetectError {
-    setup_error(format!(
-        "failed to resolve native Candle Whisper model `{model_id}`; required files: {}; --model-dir={}; cache-only={}",
-        CandleWhisperComputeType::Automatic
-            .required_bundle_files()
-            .join(", "),
-        options
-            .model_dir
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "<default huggingface cache>".to_string()),
-        options.model_cache_only
-    ))
-}
-
-#[cfg(feature = "model-bundles")]
-fn missing_whisper_model_error_with_source(
-    model_id: &str,
-    options: &CandleWhisperOptions,
-    source: impl std::fmt::Display,
-) -> media_core::DetectError {
-    setup_error(format!(
-        "failed to resolve native Candle Whisper model `{model_id}`; required files: {}; --model-dir={}; cache-only={}: {source}",
-        CandleWhisperComputeType::Automatic
-            .required_bundle_files()
-            .join(", "),
-        options
-            .model_dir
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "<default huggingface cache>".to_string()),
-        options.model_cache_only
-    ))
 }
 
 pub(super) fn whisper_setup_diagnostics(setup: &WhisperRunSetup) -> Vec<String> {

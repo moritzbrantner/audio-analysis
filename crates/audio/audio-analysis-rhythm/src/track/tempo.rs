@@ -1,0 +1,775 @@
+//! Tempo hypotheses, the local tempo path and the tempo map.
+
+use crate::track::beats::{beat_path_support, track_beat_frames};
+use crate::track::{TempoCandidate, TempoPoint};
+
+#[derive(Debug, Clone, Copy)]
+struct LocalTempoCandidate {
+    bpm: f32,
+    score: f32,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct TempoPath {
+    pub(super) bpm_by_frame: Vec<f32>,
+    pub(super) confidence_by_frame: Vec<f32>,
+}
+
+pub(super) fn estimate_tempo_candidates(
+    novelty: &[f32],
+    frame_rate: f32,
+    min_bpm: f32,
+    max_bpm: f32,
+    candidate_count: usize,
+) -> Vec<TempoCandidate> {
+    if novelty.len() < 3 || frame_rate <= 0.0 {
+        return Vec::new();
+    }
+    let min_lag = ((60.0 * frame_rate / max_bpm).ceil() as usize).max(1);
+    let max_lag =
+        ((60.0 * frame_rate / min_bpm).floor() as usize).min(novelty.len().saturating_sub(1));
+    if min_lag > max_lag {
+        return Vec::new();
+    }
+    let total_energy = novelty.iter().map(|value| value * value).sum::<f32>();
+    if total_energy <= f32::EPSILON {
+        return Vec::new();
+    }
+
+    let scored = (min_lag..=max_lag)
+        .map(|lag| {
+            let support = novelty
+                .iter()
+                .skip(lag)
+                .zip(novelty.iter())
+                .map(|(right, left)| right * left)
+                .sum::<f32>();
+            (lag, (support / total_energy).clamp(0.0, 1.0))
+        })
+        .collect::<Vec<_>>();
+
+    let mut peaks = Vec::new();
+    for index in 0..scored.len() {
+        let (lag, score) = scored[index];
+        if score <= 0.0 {
+            continue;
+        }
+        let left = index.checked_sub(1).map_or(0.0, |item| scored[item].1);
+        let right = scored.get(index + 1).map_or(0.0, |item| item.1);
+        if score >= left && score >= right {
+            let bpm = 60.0 * frame_rate / lag as f32;
+            peaks.push(TempoCandidate {
+                bpm,
+                score,
+                autocorrelation_score: score,
+                beat_support: 0.0,
+            });
+        }
+    }
+    peaks.sort_by(|left, right| right.score.total_cmp(&left.score));
+
+    let mut selected = Vec::new();
+    for candidate in peaks {
+        if selected.iter().any(|existing: &TempoCandidate| {
+            ((existing.bpm - candidate.bpm).abs() / existing.bpm.max(candidate.bpm)) < 0.025
+        }) {
+            continue;
+        }
+        selected.push(candidate);
+        if selected.len() == candidate_count {
+            break;
+        }
+    }
+    selected
+}
+
+pub(super) fn rescore_tempo_candidates(
+    mut candidates: Vec<TempoCandidate>,
+    novelty: &[f32],
+    low_candidates: &[TempoCandidate],
+    frame_rate: f32,
+    tightness: f32,
+    candidate_count: usize,
+) -> (Vec<TempoCandidate>, f32) {
+    for candidate in &mut candidates {
+        let path = track_beat_frames(novelty, frame_rate, candidate.bpm, tightness);
+        candidate.beat_support = beat_path_support(&path, novelty, frame_rate, candidate.bpm);
+    }
+    combine_tempo_candidate_scores(&mut candidates);
+    apply_low_band_periodicity(&mut candidates, low_candidates);
+    // The tactus preference is a ranking prior, not new evidence. Keep the
+    // pre-prior scores for confidence and the short-excerpt abstention rule.
+    let evidence = candidates.clone();
+    apply_tactus_octave_prior(&mut candidates);
+    candidates.sort_by(|left, right| right.score.total_cmp(&left.score));
+    let evidence_margin = candidates.first().map_or(0.0, |chosen| {
+        let chosen_score = evidence
+            .iter()
+            .find(|candidate| candidate.bpm == chosen.bpm)
+            .map_or(0.0, |candidate| candidate.score);
+        let runner_up = evidence
+            .iter()
+            .filter(|candidate| candidate.bpm != chosen.bpm)
+            .map(|candidate| candidate.score)
+            .fold(0.0_f32, f32::max);
+        if chosen_score > f32::EPSILON {
+            ((chosen_score - runner_up).max(0.0) / chosen_score).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    });
+    candidates.truncate(candidate_count);
+    (candidates, evidence_margin)
+}
+
+pub(super) fn low_band_weight(candidates: &[TempoCandidate]) -> f32 {
+    0.60 * candidates
+        .iter()
+        .map(|candidate| candidate.autocorrelation_score)
+        .fold(0.0_f32, f32::max)
+}
+
+fn apply_low_band_periodicity(
+    candidates: &mut [TempoCandidate],
+    low_candidates: &[TempoCandidate],
+) {
+    // The mixed envelope can favor a syncopated subdivision over the kick's
+    // quarter-note family. Bound low-band influence by measured periodicity:
+    // weak or absent periodicity leaves the mixed/path evidence dominant.
+    let low_weight = low_band_weight(low_candidates);
+    for candidate in candidates {
+        let low_support = low_candidates
+            .iter()
+            .filter(|other| same_octave_tempo_family(candidate.bpm, other.bpm))
+            .map(|other| other.autocorrelation_score)
+            .fold(0.0_f32, f32::max);
+        candidate.score = (1.0 - low_weight) * candidate.score + low_weight * low_support;
+    }
+}
+
+fn apply_tactus_octave_prior(candidates: &mut [TempoCandidate]) {
+    // A perceived beat near 120 BPM is a weak tie-breaker, not a hard tempo
+    // range. Only competing half/double-time hypotheses receive the prior;
+    // strong direct evidence can still select a slower or faster pulse.
+    const TACTUS_BPM: f32 = 120.0;
+    const OCTAVE_PRIOR_WEIGHT: f32 = 0.04;
+    let hypotheses = candidates.to_vec();
+    for candidate in candidates {
+        let has_octave_alternative = hypotheses.iter().any(|other| {
+            let ratio = candidate.bpm / other.bpm;
+            ratio.is_finite() && ratio > 0.0 && (ratio.log2().abs() - 1.0).abs() <= 0.06
+        });
+        if has_octave_alternative {
+            let distance = (candidate.bpm / TACTUS_BPM).log2();
+            candidate.score =
+                (candidate.score - OCTAVE_PRIOR_WEIGHT * distance * distance).max(0.0);
+        }
+    }
+}
+
+fn combine_tempo_candidate_scores(candidates: &mut [TempoCandidate]) {
+    let evidence = candidates.to_vec();
+    for candidate in candidates {
+        let family_autocorrelation = evidence
+            .iter()
+            .filter(|other| same_octave_tempo_family(candidate.bpm, other.bpm))
+            .map(|other| other.autocorrelation_score)
+            .fold(candidate.autocorrelation_score, f32::max);
+        candidate.score =
+            (0.45 * family_autocorrelation + 0.55 * candidate.beat_support).clamp(0.0, 1.0);
+    }
+}
+
+fn same_octave_tempo_family(left_bpm: f32, right_bpm: f32) -> bool {
+    if !left_bpm.is_finite() || !right_bpm.is_finite() || left_bpm <= 0.0 || right_bpm <= 0.0 {
+        return false;
+    }
+    let ratio = left_bpm.max(right_bpm) / left_bpm.min(right_bpm);
+    let octaves = ratio.log2();
+    (octaves - octaves.round()).abs() <= 0.06
+}
+
+fn fold_tempo_to_anchor_octave(bpm: f32, anchor_bpm: f32, min_bpm: f32, max_bpm: f32) -> f32 {
+    if !bpm.is_finite()
+        || !anchor_bpm.is_finite()
+        || bpm <= 0.0
+        || anchor_bpm <= 0.0
+        || min_bpm <= 0.0
+        || max_bpm < min_bpm
+    {
+        return bpm;
+    }
+
+    let mut best = bpm.clamp(min_bpm, max_bpm);
+    let mut best_distance = (best / anchor_bpm).log2().abs();
+    for octave in -4..=4 {
+        let candidate = bpm * 2.0_f32.powi(octave);
+        if candidate < min_bpm || candidate > max_bpm {
+            continue;
+        }
+        let distance = (candidate / anchor_bpm).log2().abs();
+        if distance < best_distance {
+            best = candidate;
+            best_distance = distance;
+        }
+    }
+    best
+}
+
+fn fold_local_tempo_candidates(
+    candidates: Vec<TempoCandidate>,
+    anchor_bpm: f32,
+    min_bpm: f32,
+    max_bpm: f32,
+) -> Vec<LocalTempoCandidate> {
+    let mut folded = Vec::<LocalTempoCandidate>::new();
+    for candidate in candidates {
+        let bpm = fold_tempo_to_anchor_octave(candidate.bpm, anchor_bpm, min_bpm, max_bpm);
+        if let Some(existing) = folded
+            .iter_mut()
+            .find(|existing| (existing.bpm - bpm).abs() / existing.bpm.max(bpm) < 0.025)
+        {
+            if candidate.score > existing.score {
+                existing.bpm = bpm;
+                existing.score = candidate.score;
+            }
+        } else {
+            folded.push(LocalTempoCandidate {
+                bpm,
+                score: candidate.score,
+            });
+        }
+    }
+    folded
+}
+
+pub(super) fn estimate_local_tempo_path(
+    novelty: &[f32],
+    low_novelty: &[f32],
+    frame_rate: f32,
+    min_bpm: f32,
+    max_bpm: f32,
+    anchor_bpm: f32,
+    tightness: f32,
+) -> TempoPath {
+    if novelty.is_empty() || frame_rate <= 0.0 || anchor_bpm <= 0.0 {
+        return TempoPath {
+            bpm_by_frame: vec![anchor_bpm; novelty.len()],
+            confidence_by_frame: vec![0.0; novelty.len()],
+        };
+    }
+
+    let radius = ((frame_rate * 4.0).round() as usize).max(1);
+    let block_hop = ((frame_rate * 1.0).round() as usize).max(1);
+    let mut centers = Vec::new();
+    let mut blocks = Vec::new();
+    let mut center = 0_usize;
+    while center < novelty.len() {
+        let start = center.saturating_sub(radius);
+        let end = center.saturating_add(radius + 1).min(novelty.len());
+        let mut raw_candidates =
+            estimate_tempo_candidates(&novelty[start..end], frame_rate, min_bpm, max_bpm, 8);
+        let low_candidates = estimate_tempo_candidates(
+            low_novelty.get(start..end).unwrap_or(&[]),
+            frame_rate,
+            min_bpm,
+            max_bpm,
+            8,
+        );
+        apply_low_band_periodicity(&mut raw_candidates, &low_candidates);
+        let mut candidates =
+            fold_local_tempo_candidates(raw_candidates, anchor_bpm, min_bpm, max_bpm);
+        if !candidates.iter().any(|candidate| {
+            (candidate.bpm - anchor_bpm).abs() / candidate.bpm.max(anchor_bpm) < 0.025
+        }) {
+            candidates.push(LocalTempoCandidate {
+                bpm: anchor_bpm.clamp(min_bpm, max_bpm),
+                score: 0.05,
+            });
+        }
+        candidates.sort_by(|left, right| right.score.total_cmp(&left.score));
+        centers.push(center);
+        blocks.push(candidates);
+        center = center.saturating_add(block_hop);
+    }
+
+    // Short syncopated windows can favor another pulse family despite stronger
+    // whole-track evidence. A soft anchor prior preserves that global context;
+    // strong local evidence can still follow real drift and tempo changes.
+    let mut scores: Vec<Vec<f32>> = Vec::with_capacity(blocks.len());
+    let mut back: Vec<Vec<usize>> = Vec::with_capacity(blocks.len());
+    for (block_index, candidates) in blocks.iter().enumerate() {
+        let mut block_scores = vec![f32::NEG_INFINITY; candidates.len()];
+        let mut block_back = vec![0_usize; candidates.len()];
+        if block_index == 0 {
+            for (index, candidate) in candidates.iter().enumerate() {
+                block_scores[index] =
+                    candidate.score - local_anchor_penalty(candidate.bpm, anchor_bpm);
+            }
+        } else {
+            for (current_index, current) in candidates.iter().enumerate() {
+                let mut best_score = f32::NEG_INFINITY;
+                let mut best_previous = 0_usize;
+                for (previous_index, previous) in blocks[block_index - 1].iter().enumerate() {
+                    let ratio = (current.bpm / previous.bpm).log2().abs();
+                    let transition_penalty = tightness * 0.75 * ratio * ratio;
+                    let score = scores[block_index - 1][previous_index] + current.score
+                        - transition_penalty;
+                    if score > best_score {
+                        best_score = score;
+                        best_previous = previous_index;
+                    }
+                }
+                block_scores[current_index] =
+                    best_score - local_anchor_penalty(current.bpm, anchor_bpm);
+                block_back[current_index] = best_previous;
+            }
+        }
+        scores.push(block_scores);
+        back.push(block_back);
+    }
+
+    let mut selected = vec![0_usize; blocks.len()];
+    if let Some(last_scores) = scores.last() {
+        let mut state = last_scores
+            .iter()
+            .enumerate()
+            .max_by(|(_, left), (_, right)| left.total_cmp(right))
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        for block_index in (0..blocks.len()).rev() {
+            selected[block_index] = state;
+            if block_index > 0 {
+                state = back[block_index][state];
+            }
+        }
+    }
+
+    let block_bpms = blocks
+        .iter()
+        .zip(selected.iter())
+        .map(|(candidates, state)| candidates[*state].bpm)
+        .collect::<Vec<_>>();
+    let block_confidence = blocks
+        .iter()
+        .zip(selected.iter())
+        .map(|(candidates, state)| {
+            let selected_score = candidates[*state].score;
+            let runner_up = candidates
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != *state)
+                .map(|(_, candidate)| candidate.score)
+                .fold(0.0_f32, f32::max);
+            if selected_score <= f32::EPSILON {
+                0.0
+            } else {
+                ((selected_score - runner_up).max(0.0) / selected_score).clamp(0.0, 1.0)
+            }
+        })
+        .collect::<Vec<_>>();
+
+    TempoPath {
+        bpm_by_frame: interpolate_blocks(novelty.len(), &centers, &block_bpms, anchor_bpm),
+        confidence_by_frame: interpolate_blocks(novelty.len(), &centers, &block_confidence, 0.0),
+    }
+}
+
+fn local_anchor_penalty(bpm: f32, anchor_bpm: f32) -> f32 {
+    let distance = (bpm / anchor_bpm).log2().abs();
+    // Three-against-four rhythms create a persistent 4:3 tempo competitor,
+    // even if the quarter-note kick continues. Require slightly stronger
+    // local evidence to leave the established beat for that subdivision;
+    // unrelated changes keep their preexisting continuity penalty.
+    let ratio = bpm.max(anchor_bpm) / bpm.min(anchor_bpm);
+    let weight = if (ratio - 4.0 / 3.0).abs() < 0.025 {
+        0.60
+    } else {
+        0.40
+    };
+    weight * distance
+}
+
+fn interpolate_blocks(
+    frame_count: usize,
+    centers: &[usize],
+    values: &[f32],
+    fallback: f32,
+) -> Vec<f32> {
+    if frame_count == 0 {
+        return Vec::new();
+    }
+    if centers.is_empty() || values.is_empty() {
+        return vec![fallback; frame_count];
+    }
+    if centers.len() == 1 || values.len() == 1 {
+        return vec![values[0]; frame_count];
+    }
+
+    let mut result = Vec::with_capacity(frame_count);
+    let mut left_index = 0_usize;
+    for frame in 0..frame_count {
+        while left_index + 1 < centers.len() && centers[left_index + 1] < frame {
+            left_index += 1;
+        }
+        if left_index + 1 >= centers.len() {
+            result.push(*values.last().unwrap_or(&fallback));
+            continue;
+        }
+        let left_center = centers[left_index];
+        let right_center = centers[left_index + 1];
+        if frame <= left_center || right_center <= left_center {
+            result.push(values[left_index]);
+            continue;
+        }
+        let amount = (frame - left_center) as f32 / (right_center - left_center) as f32;
+        result.push(values[left_index] + (values[left_index + 1] - values[left_index]) * amount);
+    }
+    result
+}
+
+pub(super) fn build_tempo_map_with_path(
+    beat_frames: &[usize],
+    timestamps: &[f64],
+    novelty: &[f32],
+    tempo_path: &TempoPath,
+) -> Vec<TempoPoint> {
+    beat_frames
+        .iter()
+        .filter_map(|frame| {
+            let bpm = tempo_path.bpm_by_frame.get(*frame).copied()?;
+            if !bpm.is_finite() || bpm <= 0.0 {
+                return None;
+            }
+            let onset = novelty.get(*frame).copied().unwrap_or(0.0);
+            let path_confidence = tempo_path
+                .confidence_by_frame
+                .get(*frame)
+                .copied()
+                .unwrap_or(0.0);
+            Some(TempoPoint {
+                timestamp_seconds: *timestamps.get(*frame)?,
+                bpm,
+                confidence: (0.60 * onset + 0.40 * path_confidence).clamp(0.0, 1.0),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+fn build_tempo_map(beat_frames: &[usize], timestamps: &[f64], novelty: &[f32]) -> Vec<TempoPoint> {
+    if beat_frames.len() < 2 {
+        return Vec::new();
+    }
+    let intervals = beat_frames
+        .windows(2)
+        .filter_map(|pair| {
+            let left = *timestamps.get(pair[0])?;
+            let right = *timestamps.get(pair[1])?;
+            let interval = right - left;
+            (interval.is_finite() && interval > 0.0).then_some(interval)
+        })
+        .collect::<Vec<_>>();
+    if intervals.is_empty() {
+        return Vec::new();
+    }
+
+    beat_frames
+        .iter()
+        .enumerate()
+        .filter_map(|(index, frame)| {
+            let start = index.saturating_sub(2).min(intervals.len() - 1);
+            let end = (index + 2).min(intervals.len() - 1);
+            let mut local = intervals[start..=end].to_vec();
+            local.sort_by(f64::total_cmp);
+            let interval = local[local.len() / 2];
+            let bpm = (60.0 / interval) as f32;
+            if !bpm.is_finite() || bpm <= 0.0 {
+                return None;
+            }
+            let dispersion = local
+                .iter()
+                .map(|value| ((value - interval) / interval).abs() as f32)
+                .sum::<f32>()
+                / local.len() as f32;
+            let onset = novelty.get(*frame).copied().unwrap_or(0.0);
+            Some(TempoPoint {
+                timestamp_seconds: *timestamps.get(*frame)?,
+                bpm,
+                confidence: (0.65 * onset + 0.35 * (1.0 - dispersion * 4.0).clamp(0.0, 1.0))
+                    .clamp(0.0, 1.0),
+            })
+        })
+        .collect()
+}
+
+pub(super) fn summarize_tempo_map_bpm(tempo_map: &[TempoPoint], fallback_bpm: f32) -> f32 {
+    const MIN_DRIFT_POINTS: usize = 8;
+    const MIN_DRIFT_RATIO: f32 = 1.15;
+
+    if tempo_map.len() < MIN_DRIFT_POINTS {
+        return fallback_bpm;
+    }
+
+    let mut bpms = tempo_map
+        .iter()
+        .filter_map(|point| (point.bpm.is_finite() && point.bpm > 0.0).then_some(point.bpm))
+        .collect::<Vec<_>>();
+    if bpms.len() < MIN_DRIFT_POINTS {
+        return fallback_bpm;
+    }
+
+    bpms.sort_by(f32::total_cmp);
+    let trim = (bpms.len() / 10).min((bpms.len() - 1) / 2);
+    let trimmed = &bpms[trim..bpms.len() - trim];
+    let low = trimmed[0];
+    let high = trimmed[trimmed.len() - 1];
+    if high / low < MIN_DRIFT_RATIO {
+        return fallback_bpm;
+    }
+
+    let middle = trimmed.len() / 2;
+    if trimmed.len() % 2 == 0 {
+        (trimmed[middle - 1] + trimmed[middle]) * 0.5
+    } else {
+        trimmed[middle]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::track::beats::steady_local_tempo;
+    use crate::track::test_support::pulse_envelope;
+
+    #[test]
+    fn tempo_candidates_recover_regular_pulse_rate() {
+        let novelty = pulse_envelope(50, 20);
+        let candidates = estimate_tempo_candidates(&novelty, 100.0, 55.0, 220.0, 8);
+        assert!(candidates
+            .iter()
+            .any(|candidate| (candidate.bpm - 120.0).abs() < 1.0));
+    }
+
+    #[test]
+    fn beat_path_rescoring_keeps_real_path_support_visible() {
+        let novelty = pulse_envelope(50, 24);
+        let raw = estimate_tempo_candidates(&novelty, 100.0, 55.0, 220.0, 12);
+        let (candidates, _) = rescore_tempo_candidates(raw, &novelty, &[], 100.0, 1.25, 5);
+        assert!(!candidates.is_empty());
+        assert!(candidates
+            .iter()
+            .all(|candidate| candidate.beat_support > 0.0));
+        assert!(candidates
+            .iter()
+            .any(|candidate| (candidate.bpm - 120.0).abs() < 1.0));
+    }
+
+    #[test]
+    fn octave_family_periodicity_uses_beat_support_to_choose_pulse_level() {
+        let mut candidates = vec![
+            TempoCandidate {
+                bpm: 59.84,
+                score: 0.0,
+                autocorrelation_score: 0.87,
+                beat_support: 0.81,
+            },
+            TempoCandidate {
+                bpm: 122.28,
+                score: 0.0,
+                autocorrelation_score: 0.64,
+                beat_support: 0.83,
+            },
+            TempoCandidate {
+                bpm: 80.36,
+                score: 0.0,
+                autocorrelation_score: 0.05,
+                beat_support: 0.80,
+            },
+        ];
+        combine_tempo_candidate_scores(&mut candidates);
+        candidates.sort_by(|left, right| right.score.total_cmp(&left.score));
+
+        assert!((candidates[0].bpm - 122.28).abs() < 0.01);
+        assert!((candidates[1].bpm - 59.84).abs() < 0.01);
+        assert!(candidates[0].score > candidates[1].score);
+    }
+
+    #[test]
+    fn a_small_tactus_prior_breaks_octave_ties_but_preserves_clear_evidence() {
+        fn candidate(bpm: f32, score: f32) -> TempoCandidate {
+            TempoCandidate {
+                bpm,
+                score,
+                autocorrelation_score: score,
+                beat_support: score,
+            }
+        }
+
+        let mut half_time_tie = [candidate(64.0, 0.54), candidate(128.0, 0.528)];
+        apply_tactus_octave_prior(&mut half_time_tie);
+        assert!(half_time_tie[1].score > half_time_tie[0].score);
+
+        let mut clear_half_time = [candidate(68.0, 0.65), candidate(136.0, 0.615)];
+        apply_tactus_octave_prior(&mut clear_half_time);
+        assert!(clear_half_time[0].score > clear_half_time[1].score);
+
+        let mut higher_is_not_always_better = [candidate(90.0, 0.64), candidate(180.0, 0.638)];
+        apply_tactus_octave_prior(&mut higher_is_not_always_better);
+        assert!(higher_is_not_always_better[0].score > higher_is_not_always_better[1].score);
+
+        let mut unrelated = [candidate(95.0, 0.55), candidate(125.0, 0.54)];
+        let original = unrelated;
+        apply_tactus_octave_prior(&mut unrelated);
+        assert_eq!(unrelated, original);
+    }
+
+    #[test]
+    fn local_tempo_candidates_preserve_selected_octave() {
+        let folded = fold_local_tempo_candidates(
+            vec![
+                TempoCandidate {
+                    bpm: 60.0,
+                    score: 0.9,
+                    autocorrelation_score: 0.9,
+                    beat_support: 0.0,
+                },
+                TempoCandidate {
+                    bpm: 120.0,
+                    score: 0.6,
+                    autocorrelation_score: 0.6,
+                    beat_support: 0.0,
+                },
+                TempoCandidate {
+                    bpm: 150.0,
+                    score: 0.5,
+                    autocorrelation_score: 0.5,
+                    beat_support: 0.0,
+                },
+            ],
+            120.0,
+            55.0,
+            220.0,
+        );
+
+        assert!(folded.iter().any(|candidate| {
+            (candidate.bpm - 120.0).abs() < 1.0 && (candidate.score - 0.9).abs() < 0.001
+        }));
+        assert!(!folded.iter().any(|candidate| candidate.bpm < 90.0));
+        assert!(folded
+            .iter()
+            .any(|candidate| (candidate.bpm - 150.0).abs() < 1.0));
+    }
+
+    #[test]
+    fn local_tempo_path_preserves_selected_pulse_level_under_half_time_accents() {
+        let mut novelty = vec![0.0_f32; 2_400];
+        for beat in 0..48 {
+            novelty[beat * 50] = if beat % 2 == 0 { 1.0 } else { 0.58 };
+        }
+        let path = estimate_local_tempo_path(&novelty, &[], 100.0, 55.0, 220.0, 120.0, 1.25);
+        let center = path.bpm_by_frame[1_200];
+        assert!(center > 100.0 && center < 140.0, "center={center}");
+        assert!(path.bpm_by_frame.iter().all(|bpm| *bpm >= 90.0));
+    }
+
+    #[test]
+    fn local_tempo_path_follows_a_tempo_change() {
+        let mut novelty = vec![0.0_f32; 2_400];
+        for frame in (0..1_200).step_by(60) {
+            novelty[frame] = 1.0;
+        }
+        for frame in (1_200..2_400).step_by(40) {
+            novelty[frame] = 1.0;
+        }
+        let path = estimate_local_tempo_path(&novelty, &[], 100.0, 60.0, 200.0, 120.0, 1.25);
+        let early = path.bpm_by_frame[600];
+        let late = path.bpm_by_frame[1_800];
+        assert!(late > early + 20.0, "early={early}, late={late}");
+    }
+
+    #[test]
+    fn three_against_four_subdivision_needs_more_support_than_an_unrelated_tempo() {
+        let cross_rhythm = local_anchor_penalty(160.0, 120.0);
+        let unrelated = local_anchor_penalty(150.0, 120.0);
+        assert!(cross_rhythm > 0.2, "cross-rhythm penalty={cross_rhythm}");
+        assert!(unrelated < 0.15, "unrelated penalty={unrelated}");
+    }
+
+    #[test]
+    fn local_tempo_path_still_follows_a_real_four_to_three_ratio_change() {
+        let mut novelty = vec![0.0_f32; 2_400];
+        for frame in (0..1_200).step_by(50) {
+            novelty[frame] = 1.0;
+        }
+        for beat in 0..32 {
+            let frame = 1_200 + (beat as f32 * 37.5).round() as usize;
+            if let Some(strength) = novelty.get_mut(frame) {
+                *strength = 1.0;
+            }
+        }
+        let path = estimate_local_tempo_path(&novelty, &[], 100.0, 60.0, 200.0, 120.0, 1.25);
+        assert!(
+            path.bpm_by_frame[1_900] > path.bpm_by_frame[500] + 20.0,
+            "early={}, late={}",
+            path.bpm_by_frame[500],
+            path.bpm_by_frame[1_900]
+        );
+    }
+
+    #[test]
+    fn tighter_phase_tracking_requires_a_steady_local_tempo_path() {
+        assert!(!steady_local_tempo(&[], 124.0));
+        assert!(steady_local_tempo(&[123.6, 124.0, 125.0, 123.8], 124.0));
+        assert!(!steady_local_tempo(&[100.0, 110.0, 130.0, 150.0], 120.0));
+    }
+
+    #[test]
+    fn tempo_map_preserves_acceleration() {
+        let mut timestamps = vec![0.0];
+        let mut current = 0.0;
+        for index in 0..20 {
+            let bpm = 100.0 + index as f64 * 2.0;
+            current += 60.0 / bpm;
+            timestamps.push(current);
+        }
+        let frames = (0..timestamps.len()).collect::<Vec<_>>();
+        let novelty = vec![1.0; timestamps.len()];
+        let map = build_tempo_map(&frames, &timestamps, &novelty);
+        assert_eq!(map.len(), frames.len());
+        assert!(map.last().unwrap().bpm > map.first().unwrap().bpm + 20.0);
+    }
+
+    #[test]
+    fn stable_tempo_summary_preserves_global_candidate() {
+        let tempo_map = (0..16)
+            .map(|index| TempoPoint {
+                timestamp_seconds: index as f64 * 0.5,
+                bpm: 120.0 + (index % 3) as f32 - 1.0,
+                confidence: 0.8,
+            })
+            .collect::<Vec<_>>();
+
+        let summary = summarize_tempo_map_bpm(&tempo_map, 125.0);
+        assert!((summary - 125.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn drifting_tempo_summary_uses_robust_trajectory_median() {
+        let mut tempo_map = (0..21)
+            .map(|index| TempoPoint {
+                timestamp_seconds: index as f64 * 0.5,
+                bpm: 80.0 + index as f32 * 2.0,
+                confidence: 0.8,
+            })
+            .collect::<Vec<_>>();
+        tempo_map.push(TempoPoint {
+            timestamp_seconds: 11.0,
+            bpm: 220.0,
+            confidence: 0.1,
+        });
+
+        let summary = summarize_tempo_map_bpm(&tempo_map, 72.0);
+        assert!(summary > 96.0 && summary < 105.0, "summary={summary}");
+    }
+}

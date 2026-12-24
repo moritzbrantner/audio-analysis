@@ -114,5 +114,5 @@ input into a mono `OwnedAudioFrame` and returns a JSON PCM summary; it does not
 download models or run full F5/E2 synthesis.
 
 CUDA smoke coverage is opt-in and ignored by default. Run it only on a
-CUDA-capable host with local `F5_TTS_BUNDLE` and `VOCOS_BUNDLE` paths:
-`cargo test -p moritzbrantner-audio-generation-tts --features candle,cuda,external-tests native_f5_vocos_cuda_preferred_synthesis_smoke_when_requested -- --ignored`.
+CUDA-capable host with local `F5_BUNDLE` and `VOCOS_BUNDLE` paths:
+`cargo test -p moenarch-audio-generation-tts --features candle,cuda,external-tests native_f5_vocos_cuda_preferred_synthesis_smoke_when_requested -- --ignored`.

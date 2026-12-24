@@ -1,12 +1,16 @@
 #![doc = include_str!("../README.md")]
 
 mod assignment;
+mod audio;
 mod closest_pair;
 mod diarizer;
 mod embedding;
 mod errors;
 mod library;
 mod library_transfer;
+#[cfg(feature = "onnx")]
+mod log_mel;
+mod onnx_embedding;
 #[cfg(feature = "pyannote-core")]
 pub mod pyannote;
 mod request;
@@ -19,6 +23,7 @@ pub use assignment::{
     assign_speakers_to_transcript, assign_speakers_to_transcript_with_policy,
     SpeakerTranscriptAssignmentPolicy, TranscriptSpeakerOverlapPolicy,
 };
+pub use audio::SpeakerAudio;
 pub use audio_analysis_recognition::AudioRuntime;
 pub use diarizer::{
     DiarizationResult, DiarizationSegment, DiarizedSpeaker, SpeakerDiarizer,
@@ -27,10 +32,9 @@ pub use diarizer::{
     DEFAULT_MIN_SPEAKER_EVIDENCE_SECONDS,
 };
 pub use embedding::{
-    OnnxSpeakerEmbedder, OnnxSpeakerEmbeddingConfig, SpeakerAudio, SpeakerEmbedding,
-    SpeakerEmbeddingExtractor, SpeakerEmbeddingModel, SpeakerEmbeddingModelFamily,
-    SpeakerEmbeddingProvider, SpeakerEmbeddingRequest, SpeakerEmbeddingResponse,
-    SpectralSpeakerEmbedder,
+    SpeakerEmbedding, SpeakerEmbeddingExtractor, SpeakerEmbeddingModel,
+    SpeakerEmbeddingModelFamily, SpeakerEmbeddingProvider, SpeakerEmbeddingRequest,
+    SpeakerEmbeddingResponse, SpectralSpeakerEmbedder,
 };
 pub use library::{
     SpeakerConfidence, SpeakerId, SpeakerIdentificationOptions, SpeakerIdentificationResult,
@@ -41,6 +45,7 @@ pub use library_transfer::{
     SpeakerLibraryImportMode, SpeakerLibraryImportPlan, SpeakerLibraryImportReceipt,
     SpeakerLibraryImportSummary,
 };
+pub use onnx_embedding::{OnnxSpeakerEmbedder, OnnxSpeakerEmbeddingConfig};
 #[cfg(feature = "pyannote-diarization")]
 pub use pyannote::{
     inspect_pyannote_community_diarization_bundle, PyannoteCommunityDiarizationBundleReport,

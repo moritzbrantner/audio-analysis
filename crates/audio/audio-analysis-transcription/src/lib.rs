@@ -12,6 +12,8 @@ pub use resources::{
 
 #[cfg(feature = "alignment")]
 mod ctc_alignment;
+#[cfg(all(feature = "model-bundles", feature = "candle"))]
+mod model_cache;
 mod native_audio;
 mod native_bundles;
 mod native_device;

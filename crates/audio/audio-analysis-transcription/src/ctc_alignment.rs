@@ -253,37 +253,9 @@ fn alignment_model_spec(model_id: &str) -> model_runtime::HuggingFaceModelSpec {
 
 #[cfg(feature = "model-bundles")]
 fn resolve_cached_alignment_model(model_id: &str, model_dir: Option<&Path>) -> Option<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(model_dir) = model_dir {
-        roots.push(model_dir.to_path_buf());
-    } else if let Some(home) = std::env::var_os("HF_HOME") {
-        roots.push(PathBuf::from(home).join("hub"));
-    } else if let Some(home) = std::env::var_os("HOME") {
-        roots.push(PathBuf::from(home).join(".cache/huggingface/hub"));
-    }
-    for root in roots {
-        for candidate in cache_candidates(&root, model_id) {
-            if crate::native_wav2vec2::resolve_wav2vec2_bundle_paths(&candidate).is_ok() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-#[cfg(feature = "model-bundles")]
-fn cache_candidates(root: &Path, model_id: &str) -> Vec<PathBuf> {
-    let mut candidates = vec![root.to_path_buf(), root.join(model_id.replace('/', "--"))];
-    let hf_repo_dir = root.join(format!("models--{}", model_id.replace('/', "--")));
-    if let Ok(snapshot) = std::fs::read_to_string(hf_repo_dir.join("refs/main")) {
-        candidates.push(hf_repo_dir.join("snapshots").join(snapshot.trim()));
-    }
-    if let Ok(entries) = std::fs::read_dir(hf_repo_dir.join("snapshots")) {
-        for entry in entries.flatten() {
-            candidates.push(entry.path());
-        }
-    }
-    candidates
+    crate::model_cache::model_dir_candidates(model_dir, model_id)
+        .into_iter()
+        .find(|candidate| crate::native_wav2vec2::resolve_wav2vec2_bundle_paths(candidate).is_ok())
 }
 
 #[allow(dead_code)]

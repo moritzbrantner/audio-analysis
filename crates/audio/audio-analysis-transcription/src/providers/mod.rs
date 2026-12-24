@@ -1,18 +1,34 @@
 //! Provider traits, request/response DTOs and the small provider adapters.
 
-use crate::*;
+use std::path::Path;
+
+use media_core::{DetectError, Result, TranscriptionContract};
+use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "alignment")]
+use crate::ctc_alignment;
+use crate::{
+    invalid_request, native_audio, native_bundles, AlignmentOptions, DiarizationOptions,
+    NoopTranscriptionPipelineObserver, SpeakerAudio, SpeakerDiarizationResponse, SpeechSpan,
+    TranscriptionPipelineObserver, TranscriptionSource, TranscriptionTask,
+};
+#[cfg(not(feature = "alignment"))]
+use crate::{setup_error, unsupported_runtime};
 use rubato::{
     audioadapter_buffers::direct::InterleavedSlice, Fft, FixedSync, Resampler, WindowFunction,
 };
 
 mod candle;
+#[cfg(feature = "diarization")]
 mod diarization;
+mod diarization_report;
 mod whisper_cpp;
 mod whisperx;
 
 pub use candle::*;
-#[allow(unused_imports)] // Public providers are feature-gated.
+#[cfg(feature = "diarization")]
 pub use diarization::*;
+pub(crate) use diarization_report::*;
 pub use whisper_cpp::*;
 pub use whisperx::*;
 

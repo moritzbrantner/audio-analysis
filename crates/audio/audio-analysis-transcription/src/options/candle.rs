@@ -1,6 +1,15 @@
 //! Candle Whisper provider, decode and runtime options.
 
-use crate::*;
+use std::path::PathBuf;
+
+use media_core::Result;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    invalid_request, setup_error, AsrSpeechEvidence, NativeDevicePreference, TranscriptionTask,
+    CANDLE_WHISPER_ACTIVE_ROW_TENSOR_BATCH_EXECUTION,
+    CANDLE_WHISPER_AUTOREGRESSIVE_KV_CACHE_EXECUTION,
+};
 
 /// Options for the Candle Whisper native provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

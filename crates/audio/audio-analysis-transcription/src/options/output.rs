@@ -1,6 +1,6 @@
 //! Transcription output options.
 
-use crate::*;
+use serde::{Deserialize, Serialize};
 
 /// Output preferences for transcription.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

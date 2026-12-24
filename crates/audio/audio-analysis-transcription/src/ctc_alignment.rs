@@ -121,7 +121,7 @@ pub(crate) fn resolve_alignment_model(
 ) -> Result<ResolvedAlignmentModel> {
     let model_id = canonical_alignment_model_id(requested_model_id)?;
     if let Some(bundle) = &options.model_bundle {
-        crate::native_wav2vec2::resolve_wav2vec2_bundle_paths(bundle)?;
+        crate::native_wav2vec2_bundle::resolve_wav2vec2_bundle_paths(bundle)?;
         return Ok(ResolvedAlignmentModel {
             model_id,
             bundle: bundle.clone(),
@@ -135,7 +135,7 @@ pub(crate) fn resolve_alignment_model(
         if options.model_cache_only {
             let bundle = resolve_cached_alignment_model(&model_id, options.model_dir.as_deref())
                 .ok_or_else(|| missing_alignment_model_error(&model_id, options, &required))?;
-            crate::native_wav2vec2::resolve_wav2vec2_bundle_paths(&bundle)?;
+            crate::native_wav2vec2_bundle::resolve_wav2vec2_bundle_paths(&bundle)?;
             return Ok(ResolvedAlignmentModel {
                 model_id,
                 bundle,
@@ -255,7 +255,9 @@ fn alignment_model_spec(model_id: &str) -> model_runtime::HuggingFaceModelSpec {
 fn resolve_cached_alignment_model(model_id: &str, model_dir: Option<&Path>) -> Option<PathBuf> {
     crate::model_cache::model_dir_candidates(model_dir, model_id)
         .into_iter()
-        .find(|candidate| crate::native_wav2vec2::resolve_wav2vec2_bundle_paths(candidate).is_ok())
+        .find(|candidate| {
+            crate::native_wav2vec2_bundle::resolve_wav2vec2_bundle_paths(candidate).is_ok()
+        })
 }
 
 #[allow(dead_code)]

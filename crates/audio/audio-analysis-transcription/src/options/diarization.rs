@@ -1,6 +1,8 @@
 //! Transcript diarization options.
 
-use crate::*;
+use serde::{Deserialize, Serialize};
+
+use crate::SpeakerDiarizationOptions;
 
 /// Diarization options.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

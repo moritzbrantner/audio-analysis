@@ -1,6 +1,16 @@
 //! Candle Whisper transcription providers and their setup validation.
 
-use crate::*;
+use media_core::Result;
+
+#[cfg(feature = "candle")]
+use crate::{ensure_pipeline_active, native_whisper, TranscriptionPipelineEvent};
+use crate::{
+    invalid_request, native_device, unsupported_runtime, validate_asr_request,
+    validate_model_bundle_files, AsrRequest, AsrResponse, AudioTranscriptionProvider,
+    CandleWhisperDecodeConfig, CandleWhisperDecodeRequestConfig, CandleWhisperDecodeRuntime,
+    CandleWhisperOptions, CandleWhisperRuntimeControls, CandleWhisperTranscriptionRequestConfig,
+    NativeDevicePreference, NoopTranscriptionPipelineObserver, TranscriptionPipelineObserver,
+};
 
 pub(crate) const CANDLE_WHISPER_AUTOREGRESSIVE_KV_CACHE_EXECUTION: &str =
     "candle-whisper-autoregressive-kv-cache";

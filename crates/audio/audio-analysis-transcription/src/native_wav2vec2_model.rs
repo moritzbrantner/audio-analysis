@@ -5,7 +5,7 @@ use candle_core::{DType, Device, Tensor};
 use candle_nn::{ops, Activation, Conv1d, Conv1dConfig, GroupNorm, LayerNorm, Linear, Module};
 use media_core::Result;
 
-use crate::native_wav2vec2::{Wav2Vec2CtcConfig, Wav2Vec2PreprocessorConfig};
+use crate::native_wav2vec2_bundle::{Wav2Vec2CtcConfig, Wav2Vec2PreprocessorConfig};
 use crate::{model_output_mismatch, unsupported_runtime};
 
 #[derive(Clone)]

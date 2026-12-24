@@ -1,6 +1,6 @@
 //! Provider, VAD, alignment, diarization and output options.
 
-use crate::*;
+use serde::{Deserialize, Serialize};
 
 mod alignment;
 mod candle;

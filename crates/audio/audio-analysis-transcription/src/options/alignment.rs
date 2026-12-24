@@ -1,6 +1,10 @@
 //! Forced-alignment options.
 
-use crate::*;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::NativeDevicePreference;
 
 /// Timestamp interpolation behavior for missing alignment spans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

@@ -530,7 +530,7 @@ fn alignment_bundle_plan_value(input: serde_json::Value) -> Result<serde_json::V
 
     #[cfg(feature = "alignment")]
     {
-        let report = crate::native_wav2vec2::inspect_wav2vec2_bundle_layout(bundle)
+        let report = crate::native_wav2vec2_bundle::inspect_wav2vec2_bundle_layout(bundle)
             .map_err(|error| error.to_string())?;
         let supported =
             report.missing_required_keys.is_empty() && report.unsupported_reasons.is_empty();

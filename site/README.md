@@ -28,6 +28,17 @@ The main waveform's musical timeline covers the whole decoded file. After the fa
 
 The two built-in examples are synthesized deterministically in the browser: a 440 Hz reference tone and a 120 BPM click track. Their cards explain what the user should expect to discover. Tempo output explicitly surfaces plausible half-time/double-time candidates instead of implying that one selected BPM is uniquely correct.
 
+## Scripts
+
+`app.js` wires the inputs, runs one analysis after another and builds the report. The rest has one file per job:
+
+- `waveform-view.js`: the zoomable waveform, its overview, seeking and playback
+- `spectral-timeline.js`: the spectral chart
+- `report-view.js`: the report panels
+- `inspector-state.js`: the state and page elements these share
+- `signal-statistics.js`, `findings.js`, `example-audio.js`: whole-file statistics and analysis windows, key findings, built-in examples
+- `format.js`, `page-support.js`: helpers shared with the song page (`song-analysis.js`), which also prepares its samples and loads its analyzers through `whole-track-analysis.js`
+
 ## Backend boundary
 
 On GitHub Pages, backend access is disabled even when a `backend` query parameter is supplied. On localhost, the inspector probes `http://127.0.0.1:3000` by default; another base URL can be selected with `?backend=<base-url>`.

@@ -411,8 +411,10 @@ impl FfmpegAudioSource {
             return self.finish_decode();
         }
         let samples = bytes
-            .chunks_exact(4)
-            .map(|part| f32::from_le_bytes([part[0], part[1], part[2], part[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|part| f32::from_le_bytes(*part))
             .collect::<Vec<_>>();
         let timestamp = Timestamp::new(
             self.next_sample_index as i64,

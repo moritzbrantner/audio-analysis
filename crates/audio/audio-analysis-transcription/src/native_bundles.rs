@@ -50,7 +50,7 @@ pub(crate) fn resolve_required_bundle_file(bundle: &Path, file: &str) -> Result<
     )))
 }
 
-#[allow(dead_code)]
+#[cfg(feature = "alignment")]
 pub(crate) fn resolve_optional_bundle_file(bundle: &Path, file: &str) -> Result<Option<PathBuf>> {
     match resolve_required_bundle_file(bundle, file) {
         Ok(path) => Ok(Some(path)),

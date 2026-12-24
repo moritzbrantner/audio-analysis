@@ -1,5 +1,8 @@
 //! Synthesis request: text, reference voice, provider, vocoder and options.
 
+#[cfg(feature = "asr")]
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 /// In-memory PCM audio used by TTS inputs and outputs.

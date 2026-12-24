@@ -5,6 +5,8 @@ mod ctc;
 #[cfg(feature = "alignment")]
 mod ctc_alignment;
 mod errors;
+#[cfg(feature = "candle")]
+mod hugging_face;
 #[cfg(all(feature = "model-bundles", feature = "candle"))]
 mod model_cache;
 mod native_audio;

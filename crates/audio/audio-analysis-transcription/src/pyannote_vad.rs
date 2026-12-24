@@ -898,9 +898,10 @@ fn pyannote_onnx_invalid(error: runtime_onnx::OnnxRuntimeError) -> DetectError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vad_test_support::{vad_request, DetectRequest};
     #[cfg(feature = "pyannote-vad")]
-    use crate::{vad_test_support::VadRequest, LoadedAudio};
+    use crate::vad_test_support::VadRequest;
+    use crate::vad_test_support::{vad_request, DetectRequest};
+    use crate::LoadedAudio;
 
     #[derive(Debug)]
     struct MockPyannoteRunner {

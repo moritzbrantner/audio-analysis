@@ -9,6 +9,7 @@ pub(crate) enum ResolvedNativeDevice {
     Metal(usize),
 }
 
+#[cfg_attr(not(feature = "candle"), allow(dead_code))]
 impl ResolvedNativeDevice {
     pub(crate) fn diagnostic_name(&self) -> String {
         match self {
@@ -19,19 +20,16 @@ impl ResolvedNativeDevice {
     }
 
     /// True only for CUDA; feeds the `cuda=` and `alignmentCuda=` diagnostics.
-    #[allow(dead_code)]
     pub(crate) fn cuda_active(&self) -> bool {
         matches!(self, Self::Cuda(_))
     }
 
     /// True for any GPU backend (CUDA or Metal).
-    #[allow(dead_code)]
     pub(crate) fn gpu_active(&self) -> bool {
         self.gpu_backend().is_some()
     }
 
     /// Backend name of a GPU device, `None` on the CPU.
-    #[allow(dead_code)]
     pub(crate) fn gpu_backend(&self) -> Option<&'static str> {
         match self {
             Self::Cpu => None,
@@ -87,6 +85,7 @@ pub(crate) struct NativeDeviceSelection {
     pub(crate) fallback_reason: Option<String>,
 }
 
+#[cfg_attr(not(feature = "candle"), allow(dead_code))]
 impl NativeDeviceSelection {
     /// Flat `key=value` diagnostics. Without a stage the keys are `device`,
     /// `deviceRequested`, `deviceName` and `deviceFallbackReason` (ASR); a
@@ -114,6 +113,7 @@ impl NativeDeviceSelection {
     }
 }
 
+#[cfg_attr(not(feature = "candle"), allow(dead_code))]
 fn device_preference_name(preference: NativeDevicePreference) -> &'static str {
     match preference {
         NativeDevicePreference::Auto => "auto",

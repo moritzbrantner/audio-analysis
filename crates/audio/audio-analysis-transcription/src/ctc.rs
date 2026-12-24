@@ -11,7 +11,6 @@ pub struct CtcVocabulary {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)]
 pub(crate) struct CtcAlignedToken {
     pub token_id: usize,
     pub token_index: usize,
@@ -89,20 +88,6 @@ pub(crate) fn token_id(tokens: &[String], token: &str) -> Option<usize> {
     tokens.iter().position(|candidate| candidate == token)
 }
 
-#[allow(dead_code)]
-pub(crate) fn normalize_alignment_text(text: &str) -> Vec<String> {
-    text.chars()
-        .filter_map(|character| {
-            if character.is_alphanumeric() {
-                Some(character.to_lowercase().collect::<String>())
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-#[allow(dead_code)]
 pub(crate) fn build_ctc_trellis(
     emissions: &[Vec<f32>],
     token_ids: &[usize],
@@ -128,7 +113,6 @@ pub(crate) fn build_ctc_trellis(
     Ok(trellis)
 }
 
-#[allow(dead_code)]
 pub(crate) fn backtrack_ctc(
     trellis: &[Vec<f32>],
     emissions: &[Vec<f32>],
@@ -187,7 +171,7 @@ fn emission_token_score(frame: &[f32], token_id: usize, blank_id: usize) -> f32 
     }
 }
 
-#[allow(dead_code)]
+#[cfg(all(test, feature = "alignment"))]
 pub(crate) fn tokens_to_words(
     tokens: &[CtcAlignedToken],
     transcript_words: &[String],
@@ -205,7 +189,6 @@ pub(crate) fn tokens_to_words(
     )
 }
 
-#[allow(dead_code)]
 pub(crate) fn tokens_to_segment_words(
     segment_index: u64,
     tokens: &[CtcAlignedToken],

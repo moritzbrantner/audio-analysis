@@ -47,7 +47,7 @@ struct WhisperRunSetup {
     model_format: WhisperModelFormat,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn transcribe(
     options: &CandleWhisperOptions,
     request: AsrRequest,
@@ -62,9 +62,9 @@ pub(crate) fn transcribe(
 
 pub(crate) enum WhisperModelResolutionEvent {
     ResolutionStart,
-    #[allow(dead_code)] // emitted only by the optional model-bundles resolver
+    #[cfg_attr(not(feature = "model-bundles"), allow(dead_code))]
     DownloadStart,
-    #[allow(dead_code)] // emitted only by the optional model-bundles resolver
+    #[cfg_attr(not(feature = "model-bundles"), allow(dead_code))]
     DownloadEnd {
         duration_seconds: f64,
     },
@@ -212,7 +212,7 @@ impl ReusableCandleWhisperSession {
 }
 
 impl WhisperRunSetup {
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn from_options_and_request(
         options: &CandleWhisperOptions,
         request: &AsrRequest,

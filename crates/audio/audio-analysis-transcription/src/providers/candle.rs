@@ -5,11 +5,11 @@ use media_core::Result;
 #[cfg(feature = "candle")]
 use crate::{ensure_pipeline_active, native_whisper, TranscriptionPipelineEvent};
 use crate::{
-    invalid_request, native_device, unsupported_runtime, validate_asr_request,
-    validate_model_bundle_files, AsrRequest, AsrResponse, AudioTranscriptionProvider,
-    CandleWhisperDecodeConfig, CandleWhisperDecodeRequestConfig, CandleWhisperDecodeRuntime,
-    CandleWhisperOptions, CandleWhisperRuntimeControls, CandleWhisperTranscriptionRequestConfig,
-    NativeDevicePreference, NoopTranscriptionPipelineObserver, TranscriptionPipelineObserver,
+    invalid_request, native_bundles, native_device, unsupported_runtime, validate_asr_request,
+    AsrRequest, AsrResponse, AudioTranscriptionProvider, CandleWhisperDecodeConfig,
+    CandleWhisperDecodeRequestConfig, CandleWhisperDecodeRuntime, CandleWhisperOptions,
+    CandleWhisperRuntimeControls, CandleWhisperTranscriptionRequestConfig, NativeDevicePreference,
+    NoopTranscriptionPipelineObserver, TranscriptionPipelineObserver,
 };
 
 pub(crate) const CANDLE_WHISPER_AUTOREGRESSIVE_KV_CACHE_EXECUTION: &str =
@@ -725,7 +725,10 @@ pub(crate) fn validate_candle_setup(
         )));
     }
     if let Some(bundle) = &options.model_bundle {
-        validate_model_bundle_files(bundle, options.compute_type.required_bundle_files())
+        native_bundles::validate_required_bundle_files(
+            bundle,
+            options.compute_type.required_bundle_files(),
+        )
     } else {
         Ok(())
     }

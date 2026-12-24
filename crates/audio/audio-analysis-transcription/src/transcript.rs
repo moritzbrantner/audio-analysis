@@ -7,7 +7,7 @@ use media_core::{
 
 use crate::{model_output_mismatch, AlignedChar, AlignedWord, SpeechSpan};
 
-#[allow(dead_code)] // Shared by tests and optional native/alignment feature modules.
+#[cfg(any(feature = "candle", test))]
 pub(crate) fn transcription_from_segments(
     source: Option<String>,
     language: Option<String>,

@@ -528,7 +528,7 @@ impl CandleWhisperComputeType {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn setup_fallback_eligible(self) -> bool {
         matches!(self, Self::Automatic)
     }

@@ -74,19 +74,10 @@ impl Wav2Vec2ForCtc {
                     model_safetensors.display()
                 ))
             })?;
-        Self::from_tensors_inner(tensors, config, preprocessor, device)
+        Self::from_tensors(tensors, config, preprocessor, device)
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_tensors(
-        tensors: HashMap<String, Tensor>,
-        config: Wav2Vec2CtcConfig,
-        preprocessor: Wav2Vec2PreprocessorConfig,
-    ) -> Result<Self> {
-        Self::from_tensors_inner(tensors, config, preprocessor, Device::Cpu)
-    }
-
-    fn from_tensors_inner(
+    fn from_tensors(
         tensors: HashMap<String, Tensor>,
         config: Wav2Vec2CtcConfig,
         preprocessor: Wav2Vec2PreprocessorConfig,

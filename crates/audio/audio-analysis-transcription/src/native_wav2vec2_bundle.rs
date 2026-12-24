@@ -29,22 +29,6 @@ pub(crate) struct Wav2Vec2LayoutReport {
     pub unsupported_reasons: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
-pub(crate) struct Wav2Vec2ConfigSummary {
-    pub model_type: Option<String>,
-    pub architectures: Vec<String>,
-    pub vocab_size: Option<usize>,
-    pub word_delimiter_token: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
-pub(crate) struct Wav2Vec2Vocabulary {
-    pub ctc: CtcVocabulary,
-    pub word_delimiter_token: Option<String>,
-}
-
 #[derive(Debug, Deserialize)]
 struct RawWav2Vec2Config {
     #[serde(default)]
@@ -100,7 +84,6 @@ struct RawWav2Vec2Config {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)]
 pub(crate) struct Wav2Vec2CtcConfig {
     pub model_type: Option<String>,
     pub architectures: Vec<String>,
@@ -140,7 +123,6 @@ struct RawWav2Vec2PreprocessorConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct Wav2Vec2PreprocessorConfig {
     pub sampling_rate: Option<u32>,
     pub do_normalize: Option<bool>,
@@ -218,18 +200,6 @@ pub(crate) fn inspect_wav2vec2_bundle_layout(bundle: &Path) -> Result<Wav2Vec2La
         encoder_layer_count: raw.num_hidden_layers.unwrap_or(0),
         missing_required_keys,
         unsupported_reasons,
-    })
-}
-
-#[allow(dead_code)]
-pub(crate) fn parse_wav2vec2_config(path: &Path) -> Result<Wav2Vec2ConfigSummary> {
-    let config = parse_raw_wav2vec2_config(path)?;
-    validate_model_type_and_architecture(&config)?;
-    Ok(Wav2Vec2ConfigSummary {
-        model_type: config.model_type,
-        architectures: config.architectures,
-        vocab_size: config.vocab_size,
-        word_delimiter_token: config.word_delimiter_token,
     })
 }
 

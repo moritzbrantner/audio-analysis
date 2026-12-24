@@ -4,9 +4,11 @@ use std::path::Path;
 
 use media_core::Result;
 
+#[cfg(test)]
+use crate::ctc::CtcVocabulary;
 use crate::ctc::{
     backtrack_ctc, build_ctc_trellis, normalize_text_to_aligned_chars, tokens_to_segment_words,
-    CtcAlignedToken, CtcVocabulary,
+    CtcAlignedToken,
 };
 use crate::native_device::ResolvedNativeDevice;
 use crate::native_wav2vec2_bundle::{
@@ -24,7 +26,6 @@ pub(crate) enum Wav2Vec2ModelLoadEvent {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)]
 pub(crate) struct Wav2Vec2CtcEmission {
     pub segment_index: u64,
     pub emissions: Vec<Vec<f32>>,
@@ -39,7 +40,6 @@ pub(crate) struct Wav2Vec2CtcEmission {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct AlignedInputChar {
     pub char_index: usize,
     pub character: String,
@@ -53,7 +53,7 @@ pub(crate) struct NativeAlignmentResult {
     pub fallback_segment_indices: Vec<u64>,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn emit_wav2vec2_ctc(
     bundle: &Path,
     request: &AlignmentRequest,
@@ -66,7 +66,7 @@ pub(crate) fn emit_wav2vec2_ctc(
         .collect())
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn align_wav2vec2_ctc(
     bundle: &Path,
     request: &AlignmentRequest,
@@ -172,6 +172,7 @@ fn align_wav2vec2_emission_segments(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn emit_wav2vec2_ctc_segments(
     bundle: &Path,
     request: &AlignmentRequest,
@@ -277,7 +278,7 @@ pub(crate) fn emit_wav2vec2_ctc_segments_with_load_observer(
     Ok(segments)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn normalized_text_to_token_ids(
     text: &str,
     vocab: &CtcVocabulary,

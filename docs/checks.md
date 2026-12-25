@@ -15,7 +15,8 @@ It asks for 8 GiB of free space on the target filesystem. Raise `AGENT_MIN_FREE_
 | `scripts/check-fast.sh` | Lockfile, workspace Clippy, workspace tests | The local loop |
 | `scripts/check-handoff.sh` | Diff hygiene, readiness for the active profile, then `check-fast.sh` | Once before review |
 | `scripts/check-adapters.sh` | Workspace tests plus the optional CPU feature sets | After changes to adapter shells or to model code behind a feature |
-| `scripts/check-preflight.sh` | `check-fast.sh`, `check-adapters.sh`, documentation and packaging | Hosted CI |
+| `scripts/check-optional-features.sh` | Non-CUDA feature combinations shared by adapter checks and preflight | After workspace tests |
+| `scripts/check-preflight.sh` | `check-fast.sh`, optional feature checks, documentation and packaging | Hosted CI |
 | `scripts/check-cuda.sh` | Transcription and TTS with CUDA | On a machine with a CUDA device and `nvcc` |
 
 The workspace tests use default features and leave out most model code, so a change to model loading or execution needs `check-adapters.sh` or its line for the affected crate.

@@ -283,17 +283,25 @@ fn argmax_log_probability(values: &[f64]) -> Option<usize> {
 }
 
 fn top_log_probabilities(values: &[f64], count: usize) -> Vec<(usize, f64)> {
-    let mut ranked = values
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|(_, value)| value.is_finite())
-        .collect::<Vec<_>>();
-    ranked.sort_by(|(left_index, left), (right_index, right)| {
-        right
-            .total_cmp(left)
-            .then_with(|| left_index.cmp(right_index))
-    });
+    let count = count.min(values.len());
+    if count == 0 {
+        return Vec::new();
+    }
+    let rank = |(i, a): &(usize, f64), (j, b): &(usize, f64)| b.total_cmp(a).then_with(|| i.cmp(j));
+    // A discarded token already has at least count better tokens. Future
+    // scores cannot bring it back, even when a tie crosses a batch boundary.
+    let limit = count.saturating_mul(2);
+    let mut ranked = Vec::with_capacity(limit.min(values.len()));
+    for (index, score) in values.iter().copied().enumerate() {
+        if score.is_finite() {
+            ranked.push((index, score));
+            if ranked.len() == limit {
+                ranked.select_nth_unstable_by(count, rank);
+                ranked.truncate(count);
+            }
+        }
+    }
+    ranked.sort_unstable_by(rank);
     ranked.truncate(count);
     ranked
 }
@@ -345,6 +353,25 @@ impl SeededRng {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn beam_ranking_matches_full_sort_across_batches() {
+        let mut values: Vec<_> = (0..4096).map(|i| ((i * 43) % 97) as f64).collect();
+        values.extend([f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, 0.0]);
+        let mut expected: Vec<_> = values
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, score)| score.is_finite())
+            .collect();
+        expected.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for count in [0, 1, 5, 37, 512, values.len(), usize::MAX] {
+            let actual = top_log_probabilities(&values, count);
+            assert_eq!(actual, expected[..count.min(expected.len())]);
+            assert!(actual.capacity() <= count.saturating_mul(2));
+        }
+        assert!(top_log_probabilities(&[f64::NEG_INFINITY], 3).is_empty());
+    }
 
     #[test]
     fn seeded_sampling_repeats_the_same_sequence() {

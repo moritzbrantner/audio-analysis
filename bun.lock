@@ -333,7 +333,7 @@
     },
   },
   "catalog": {
-    "@moritzbrantner/analysis-workbench": "github:moritzbrantner/platform-packages#dd88989d4ca4244c6a7a88e73d6590c17aab5ca5",
+    "@moritzbrantner/analysis-workbench": "github:moritzbrantner/platform-packages#94c476b9f6709bad5df7dc74be3c60792bd8a72a",
   },
   "packages": {
     "@alloc/quick-lru": ["@alloc/quick-lru@5.3.0", "", {}, "sha512-U4+70Pc5ZS9osnCBCE5Jha/ciHM+Yp+CNMNC/7HvYbNRk1Ldd+f7qO65W5qfhu/TCv+/ozljlXXe9Nj8419DMA=="],
@@ -438,7 +438,7 @@
 
     "@jridgewell/trace-mapping": ["@jridgewell/trace-mapping@0.3.31", "", { "dependencies": { "@jridgewell/resolve-uri": "^3.1.0", "@jridgewell/sourcemap-codec": "^1.4.14" } }, "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw=="],
 
-    "@moritzbrantner/analysis-workbench": ["@moritzbrantner/analysis-workbench@github:moritzbrantner/platform-packages#dd88989", { "peerDependencies": { "react": "^19.0.0" } }, "moritzbrantner-platform-packages-dd88989", "sha512-NFlqcZU6AgsnWRKaoFfJ1VGnRuKDRW8BFS6FG6ymLpM8/mZmBSWnRq1lEcX0K+IBkWmmb2rWSQpV0aY69PMIvg=="],
+    "@moritzbrantner/analysis-workbench": ["platform-packages@github:moritzbrantner/platform-packages#94c476b", {}, "moritzbrantner-platform-packages-94c476b", "sha512-gL4LmN+BmH6GRqCRMsp42oByiHtJXvKLCKja/Ko3MtkQQuZMxWaxYvhTy3mmcAUF7Z1o9LXN2IACIIS5+jap1A=="],
 
     "@moritzbrantner/audio-analysis-core-app": ["@moritzbrantner/audio-analysis-core-app@workspace:packages/audio-analysis-core-app"],
 

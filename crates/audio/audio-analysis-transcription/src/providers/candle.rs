@@ -97,6 +97,9 @@ impl CandleWhisperTranscriber {
                             model_id: model_id.clone(),
                             duration_seconds,
                         }),
+                        native_whisper::WhisperModelResolutionEvent::Progress(fraction) => {
+                            observer.stage_progress("asr", fraction);
+                        }
                     }
                     ensure_pipeline_active(observer)
                 },
@@ -339,6 +342,9 @@ impl ReusableCandleWhisperTranscriber {
                                 model_id: model_id.clone(),
                                 duration_seconds,
                             });
+                        }
+                        native_whisper::ReusableCandleWhisperSessionEvent::Progress(fraction) => {
+                            observer.stage_progress("asr", fraction);
                         }
                         native_whisper::ReusableCandleWhisperSessionEvent::Reuse => {
                             observer.observe(TranscriptionPipelineEvent::ModelReuse {

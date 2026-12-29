@@ -22,7 +22,11 @@ use crate::{
 
 pub(crate) enum Wav2Vec2ModelLoadEvent {
     Start,
-    End { duration_seconds: f64 },
+    End {
+        duration_seconds: f64,
+    },
+    /// Share of the transcript segments whose audio has been processed.
+    Progress(f64),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -211,7 +215,11 @@ pub(crate) fn emit_wav2vec2_ctc_segments_with_load_observer(
     });
     let mut segments = Vec::new();
     let audio_duration = request.audio.duration_seconds();
-    for segment in &request.transcript.segments {
+    let segment_count = request.transcript.segments.len();
+    for (position, segment) in request.transcript.segments.iter().enumerate() {
+        observe_load(Wav2Vec2ModelLoadEvent::Progress(
+            position as f64 / segment_count as f64,
+        ));
         let segment_start = segment.start_seconds().unwrap_or(0.0);
         let segment_end = segment.end_seconds().unwrap_or(audio_duration);
         if !segment_start.is_finite()

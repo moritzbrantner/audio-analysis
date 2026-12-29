@@ -75,6 +75,8 @@ pub(crate) enum WhisperModelResolutionEvent {
     LoadEnd {
         duration_seconds: f64,
     },
+    /// Share of the requested speech that has been transcribed.
+    Progress(f64),
 }
 
 pub(crate) fn transcribe_with_load_observer(
@@ -96,18 +98,24 @@ pub(crate) fn transcribe_with_load_observer(
         duration_seconds: load_started.elapsed().as_secs_f64(),
     })?;
     let resolved_device = session.setup.resolved_device.clone();
-    with_decoder_threads(config.runtime.decoder_threads, &resolved_device, || {
-        session.transcribe_chunks(options, config, request)
-    })
+    with_decoder_threads(
+        config.runtime.decoder_threads,
+        &resolved_device,
+        &mut |fraction| on_resolution(WhisperModelResolutionEvent::Progress(fraction)),
+        |progress| session.transcribe_chunks(options, config, request, progress),
+    )
 }
 
+/// Runs the decoder, in its own thread pool when requested. `observe` always runs on the caller's
+/// thread. An error from it, such as a cancellation, stops the decoder at its next report.
 fn with_decoder_threads<T: Send>(
     decoder_threads: Option<usize>,
     resolved_device: &ResolvedNativeDevice,
-    run: impl FnOnce() -> Result<T> + Send,
+    observe: &mut dyn FnMut(f64) -> Result<()>,
+    run: impl FnOnce(&mut dyn FnMut(f64) -> Result<()>) -> Result<T> + Send,
 ) -> Result<T> {
     let Some(decoder_threads) = decoder_threads else {
-        return run();
+        return run(observe);
     };
     if decoder_threads == 0 {
         return Err(invalid_request(
@@ -115,7 +123,7 @@ fn with_decoder_threads<T: Send>(
         ));
     }
     if resolved_device.gpu_active() {
-        return run();
+        return run(observe);
     }
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(decoder_threads)
@@ -125,17 +133,43 @@ fn with_decoder_threads<T: Send>(
                 "failed to create a request-scoped Candle Whisper decoder pool with {decoder_threads} threads: {error}"
             ))
         })?;
-    pool.install(run)
+    let (reports, received) = std::sync::mpsc::channel();
+    let (replies, answers) = std::sync::mpsc::channel();
+    let mut outcome = None;
+    pool.in_place_scope(|scope| {
+        let outcome = &mut outcome;
+        scope.spawn(move |_| {
+            *outcome = Some(run(&mut |fraction| {
+                let stopped = || setup_error("the transcription observer stopped responding");
+                reports.send(fraction).map_err(|_| stopped())?;
+                answers.recv().map_err(|_| stopped())?
+            }));
+        });
+        for fraction in received {
+            if replies.send(observe(fraction)).is_err() {
+                break;
+            }
+        }
+    });
+    outcome.expect("the decoder scope waits for its task")
 }
 
 pub(crate) enum ReusableCandleWhisperSessionEvent {
     ResolutionStart,
     DownloadStart,
-    DownloadEnd { duration_seconds: f64 },
-    ResolutionEnd { source: &'static str },
+    DownloadEnd {
+        duration_seconds: f64,
+    },
+    ResolutionEnd {
+        source: &'static str,
+    },
     LoadStart,
-    LoadEnd { duration_seconds: f64 },
+    LoadEnd {
+        duration_seconds: f64,
+    },
     Reuse,
+    /// Share of the requested speech that has been transcribed.
+    Progress(f64),
 }
 
 pub(crate) struct ReusableCandleWhisperSession {
@@ -174,6 +208,9 @@ impl ReusableCandleWhisperSession {
                     WhisperModelResolutionEvent::LoadStart => {
                         unreachable!("setup resolution does not emit load start")
                     }
+                    WhisperModelResolutionEvent::Progress(_) => {
+                        unreachable!("setup resolution does not transcribe")
+                    }
                 })
             },
         )?;
@@ -198,10 +235,16 @@ impl ReusableCandleWhisperSession {
             .as_mut()
             .expect("reusable Candle Whisper session is loaded");
         let resolved_device = session.session.setup.resolved_device.clone();
-        let mut response =
-            with_decoder_threads(config.runtime.decoder_threads, &resolved_device, || {
-                session.session.transcribe_chunks(options, config, request)
-            })?;
+        let mut response = with_decoder_threads(
+            config.runtime.decoder_threads,
+            &resolved_device,
+            &mut |fraction| observe(ReusableCandleWhisperSessionEvent::Progress(fraction)),
+            |progress| {
+                session
+                    .session
+                    .transcribe_chunks(options, config, request, progress)
+            },
+        )?;
         response.diagnostics.push(if session_reused {
             "asrModelSession=reused".to_string()
         } else {

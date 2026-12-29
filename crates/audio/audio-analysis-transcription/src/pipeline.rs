@@ -119,6 +119,13 @@ pub trait TranscriptionPipelineObserver {
     ) {
     }
 
+    /// Reports how much of a stage's work is done, from 0 to 1.
+    ///
+    /// `stage` uses the names of the model events: `asr`, `alignment` or
+    /// `diarization`. Providers report after finished work only, so a stage
+    /// without reports has no measurable progress. Values never decrease.
+    fn stage_progress(&mut self, _stage: &str, _fraction: f64) {}
+
     /// Returns whether the current pipeline should stop at its next safe phase boundary.
     fn cancellation_requested(&self) -> bool {
         false
@@ -600,7 +607,8 @@ pub fn run_transcription_pipeline_with_observer(
             provider: diarization_progress_provider(provider.provider_id(), &request.diarization),
         });
         ensure_pipeline_active(observer)?;
-        let response = provider.diarize(audio, &transcript, &request.diarization)?;
+        let response =
+            provider.diarize_with_observer(audio, &transcript, &request.diarization, observer)?;
         observer.observe(TranscriptionPipelineEvent::DiarizationEnd {
             speakers: diarization_speaker_count(&response),
             segments: response.segments.len(),

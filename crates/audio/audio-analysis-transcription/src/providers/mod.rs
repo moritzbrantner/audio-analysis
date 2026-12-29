@@ -272,6 +272,16 @@ pub trait TranscriptDiarizationProvider {
         transcript: &TranscriptionContract,
         options: &DiarizationOptions,
     ) -> Result<SpeakerDiarizationResponse>;
+
+    fn diarize_with_observer(
+        &mut self,
+        audio: LoadedAudio,
+        transcript: &TranscriptionContract,
+        options: &DiarizationOptions,
+        _observer: &mut dyn TranscriptionPipelineObserver,
+    ) -> Result<SpeakerDiarizationResponse> {
+        self.diarize(audio, transcript, options)
+    }
 }
 
 /// Feature-gated CTC forced aligner.

@@ -342,10 +342,15 @@ This is the provider-agnostic primitive seam for tests, experiments, and package
 surfaces that already own custom provider construction. The observer variant
 emits phase-level `TranscriptionPipelineObserver` events for validation, decode,
 VAD, ASR, alignment, diarization, model resolution/download, and model
-load/reuse activity. Observer methods for resolution, download, and cooperative
-cancellation have default no-op behavior so existing observers remain source
-compatible. A cancellation request stops execution at the next safe pipeline
-or model-resolution boundary.
+load/reuse activity. `stage_progress(stage, fraction)` reports how much of the
+`asr`, `alignment` or `diarization` stage is done, from 0 to 1. Candle Whisper
+reports after each decoded window or batch, the CTC aligner for each segment,
+and the built-in spectral diarizer for each embedded piece of speech. Other
+providers report nothing until they call it. Observer methods for progress,
+resolution, download, and cooperative cancellation have default no-op behavior
+so existing observers remain source compatible. A cancellation request stops
+execution at the next safe pipeline or model-resolution boundary, or after the
+Whisper window or batch being decoded.
 
 Use `NativeTranscriptionRunner` with `NativeTranscriptionRunnerOptions` for
 repeated native finite transcription requests. The runner owns the native

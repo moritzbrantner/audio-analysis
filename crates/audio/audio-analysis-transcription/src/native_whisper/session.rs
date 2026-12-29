@@ -132,6 +132,7 @@ impl CandleWhisperSession {
         options: &CandleWhisperOptions,
         config: &CandleWhisperTranscriptionRequestConfig,
         request: AsrRequest,
+        observe_progress: &mut dyn FnMut(f64) -> Result<()>,
     ) -> Result<AsrResponse> {
         let controls = &config.runtime;
         let mut decode = self.resolve_request_decode_config(&config.decode)?;
@@ -194,7 +195,16 @@ impl CandleWhisperSession {
             } else {
                 WhisperFeatureExtractorMode::Legacy
             };
+        let speech_seconds = |chunks: &[crate::SpeechSpan]| -> f64 {
+            chunks
+                .iter()
+                .map(|chunk| chunk.end_seconds - chunk.start_seconds)
+                .sum()
+        };
+        let total_seconds = speech_seconds(&request.chunks);
+        let mut finished_seconds = 0.0_f64;
         for batch in request.chunks.chunks(batch_size) {
+            let batch_seconds = speech_seconds(batch);
             let windows = collect_chunk_windows(
                 &request.audio.samples,
                 request.audio.sample_rate,
@@ -204,7 +214,7 @@ impl CandleWhisperSession {
             let timed_windows = match options.decode_runtime {
                 CandleWhisperDecodeRuntime::AutoregressiveKvCache => {
                     let mut decoded = Vec::with_capacity(windows.len());
-                    for window in &windows {
+                    for (position, window) in windows.iter().enumerate() {
                         let mut window_decode = decode.clone();
                         window_decode.initial_prompt_tokens =
                             prompt_state.current_prompt_tokens(max_prompt_tokens);
@@ -219,6 +229,9 @@ impl CandleWhisperSession {
                             max_prompt_tokens,
                         );
                         decoded.push(timed);
+                        let share = (position + 1) as f64 / windows.len() as f64;
+                        let finished = finished_seconds + batch_seconds * share;
+                        observe_progress((finished / total_seconds).min(1.0))?;
                     }
                     decoded
                 }
@@ -230,6 +243,10 @@ impl CandleWhisperSession {
                         decode,
                     )?,
             };
+            finished_seconds += batch_seconds;
+            if options.decode_runtime == CandleWhisperDecodeRuntime::ActiveRowTensorBatch {
+                observe_progress((finished_seconds / total_seconds).min(1.0))?;
+            }
             for (window, timed) in windows.iter().zip(timed_windows) {
                 debug_assert!(window.chunk_start_seconds <= window.global_start_seconds);
                 debug_assert!(window.local_start_seconds <= window.local_end_seconds);

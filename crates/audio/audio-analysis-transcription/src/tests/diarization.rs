@@ -955,3 +955,46 @@ fn native_pipeline_runs_alignment_before_diarization() {
         Some("SPEAKER_ALIGNED")
     );
 }
+
+#[cfg(feature = "diarization")]
+#[test]
+fn spectral_diarization_reports_its_share_of_the_speech() {
+    let audio = LoadedAudio {
+        samples: (0..64_000).map(|i| (i as f32 * 0.05).sin() * 0.3).collect(),
+        sample_rate: 16_000,
+        channels: 1,
+        source: None,
+    };
+    let segment = |index, start, end| {
+        TranscriptSegmentContract::new(index, "words")
+            .with_time_range(Some(start), Some(end))
+            .unwrap()
+    };
+    let transcript = crate::transcription_from_segments(
+        None,
+        None,
+        vec![segment(0, 0.0, 1.0), segment(1, 1.5, 3.5)],
+    )
+    .unwrap();
+    let options = DiarizationOptions::default();
+    let mut observer = RecordingObserver::default();
+
+    let observed = NativeSpeakerDiarizationProvider
+        .diarize_with_observer(audio.clone(), &transcript, &options, &mut observer)
+        .unwrap();
+
+    let fractions = observer
+        .progress
+        .iter()
+        .map(|(stage, fraction)| {
+            assert_eq!(stage, "diarization");
+            *fraction
+        })
+        .collect::<Vec<_>>();
+    assert!(fractions.len() >= 2 && fractions.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert!((fractions.last().unwrap() - 1.0).abs() < 1e-3);
+    let plain = NativeSpeakerDiarizationProvider
+        .diarize(audio, &transcript, &options)
+        .unwrap();
+    assert_eq!(observed, plain);
+}

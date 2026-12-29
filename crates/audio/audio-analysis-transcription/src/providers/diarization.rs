@@ -4,9 +4,43 @@ use media_core::{Result, TranscriptionContract};
 
 use crate::{
     invalid_request, native_audio, setup_error, DiarizationOptions, EnergyVoiceActivityDetector,
-    LoadedAudio, SpeakerAudio, SpeakerDiarizationResponse, SpeakerSegmentPrediction, SpeechSpan,
-    TranscriptDiarizationProvider, VadOptions, VadResponse, VoiceActivityDetector,
+    LoadedAudio, NoopTranscriptionPipelineObserver, SpeakerAudio, SpeakerDiarizationResponse,
+    SpeakerSegmentPrediction, SpeechSpan, TranscriptDiarizationProvider,
+    TranscriptionPipelineObserver, VadOptions, VadResponse, VoiceActivityDetector,
 };
+
+/// Reports progress as the wrapped extractor works through the speech.
+struct ObservedEmbedder<'a, E> {
+    inner: E,
+    total_seconds: f64,
+    done_seconds: f64,
+    observer: &'a mut dyn TranscriptionPipelineObserver,
+}
+
+impl<E: audio_analysis_speakers::SpeakerEmbeddingExtractor>
+    audio_analysis_speakers::SpeakerEmbeddingExtractor for ObservedEmbedder<'_, E>
+{
+    fn model_info(&self) -> audio_analysis_speakers::SpeakerEmbeddingModel {
+        self.inner.model_info()
+    }
+
+    fn embed_speaker(
+        &mut self,
+        audio: &SpeakerAudio<'_>,
+    ) -> Result<audio_analysis_speakers::SpeakerEmbedding> {
+        let embedding = self.inner.embed_speaker(audio)?;
+        self.done_seconds += audio.samples().len() as f64
+            / f64::from(audio.channels().max(1))
+            / f64::from(audio.sample_rate().max(1));
+        if self.total_seconds > 0.0 {
+            self.observer.stage_progress(
+                "diarization",
+                (self.done_seconds / self.total_seconds).min(1.0),
+            );
+        }
+        Ok(embedding)
+    }
+}
 
 /// Native deterministic speaker diarization adapter.
 #[derive(Debug, Clone, Default)]
@@ -22,6 +56,19 @@ impl TranscriptDiarizationProvider for NativeSpeakerDiarizationProvider {
         audio: LoadedAudio,
         transcript: &TranscriptionContract,
         options: &DiarizationOptions,
+    ) -> Result<SpeakerDiarizationResponse> {
+        let mut observer = NoopTranscriptionPipelineObserver;
+        self.diarize_with_observer(audio, transcript, options, &mut observer)
+    }
+
+    /// Progress is reported for the built-in spectral embedder when the
+    /// transcript supplies the speech spans. Model-backed paths report none.
+    fn diarize_with_observer(
+        &mut self,
+        audio: LoadedAudio,
+        transcript: &TranscriptionContract,
+        options: &DiarizationOptions,
+        observer: &mut dyn TranscriptionPipelineObserver,
     ) -> Result<SpeakerDiarizationResponse> {
         native_audio::validate_loaded_audio(&audio)?;
         if options.is_pyannote_model() {
@@ -44,7 +91,15 @@ impl TranscriptDiarizationProvider for NativeSpeakerDiarizationProvider {
         if !spans.is_empty() {
             let speaker_audio =
                 audio_analysis_speakers::SpeakerAudio::mono(&audio.samples, audio.sample_rate)?;
-            let embedder = audio_analysis_speakers::SpectralSpeakerEmbedder::default();
+            let embedder = ObservedEmbedder {
+                inner: audio_analysis_speakers::SpectralSpeakerEmbedder::default(),
+                total_seconds: spans
+                    .iter()
+                    .map(|span| span.end_seconds - span.start_seconds)
+                    .sum(),
+                done_seconds: 0.0,
+                observer,
+            };
             let vad = TranscriptSpeechSpanVad { spans };
             let mut diarizer = audio_analysis_speakers::WindowedSpeakerDiarizer::new(embedder, vad)
                 .cluster_threshold(0.95)?

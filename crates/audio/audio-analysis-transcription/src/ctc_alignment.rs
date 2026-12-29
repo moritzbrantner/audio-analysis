@@ -46,6 +46,9 @@ pub(crate) fn align_with_observer(
                     duration_seconds,
                 });
             }
+            crate::native_wav2vec2::Wav2Vec2ModelLoadEvent::Progress(fraction) => {
+                observer.stage_progress("alignment", fraction);
+            }
         },
     )?;
     let mut diagnostics = vec![

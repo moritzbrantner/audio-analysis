@@ -22,7 +22,11 @@ use crate::{
 
 pub(crate) enum Wav2Vec2ModelLoadEvent {
     Start,
-    End { duration_seconds: f64 },
+    End {
+        duration_seconds: f64,
+    },
+    /// Share of the transcript's segment time that has been processed.
+    Progress(f64),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -211,9 +215,22 @@ pub(crate) fn emit_wav2vec2_ctc_segments_with_load_observer(
     });
     let mut segments = Vec::new();
     let audio_duration = request.audio.duration_seconds();
+    let bounds = |segment: &media_core::TranscriptSegmentContract| {
+        (
+            segment.start_seconds().unwrap_or(0.0),
+            segment.end_seconds().unwrap_or(audio_duration),
+        )
+    };
+    let total_seconds: f64 = request
+        .transcript
+        .segments
+        .iter()
+        .map(bounds)
+        .map(|(start, end)| end - start)
+        .sum();
+    let mut finished_seconds = 0.0;
     for segment in &request.transcript.segments {
-        let segment_start = segment.start_seconds().unwrap_or(0.0);
-        let segment_end = segment.end_seconds().unwrap_or(audio_duration);
+        let (segment_start, segment_end) = bounds(segment);
         if !segment_start.is_finite()
             || !segment_end.is_finite()
             || segment_end < segment_start
@@ -223,6 +240,12 @@ pub(crate) fn emit_wav2vec2_ctc_segments_with_load_observer(
                 "transcript segment timing is outside audio range",
             ));
         }
+        if total_seconds > 0.0 {
+            observe_load(Wav2Vec2ModelLoadEvent::Progress(
+                finished_seconds / total_seconds,
+            ));
+        }
+        finished_seconds += segment_end - segment_start;
         let transcript_words = segment_words(segment);
         // A zero-length segment has no audio to align; keep it unaligned.
         if transcript_words.is_empty() || segment_end == segment_start {

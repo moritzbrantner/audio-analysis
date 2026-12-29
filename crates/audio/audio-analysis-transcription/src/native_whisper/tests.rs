@@ -526,6 +526,7 @@ fn model_resolution_observer_reports_explicit_bundle_boundaries_in_order() {
                 WhisperModelResolutionEvent::DownloadEnd { .. } => "download-end",
                 WhisperModelResolutionEvent::LoadStart => "load-start",
                 WhisperModelResolutionEvent::LoadEnd { .. } => "load-end",
+                WhisperModelResolutionEvent::Progress(_) => "progress",
             });
             Ok(())
         },
@@ -646,7 +647,8 @@ fn decoder_thread_pools_are_request_scoped_under_concurrency() {
             with_decoder_threads(
                 Some(decoder_threads),
                 &ResolvedNativeDevice::Cpu,
-                move || {
+                &mut |_| Ok(()),
+                move |_| {
                     barrier.wait();
                     Ok(rayon::current_num_threads())
                 },
@@ -672,7 +674,7 @@ fn omitted_decoder_threads_preserve_the_callers_default_rayon_runtime() {
         .unwrap();
 
     let observed = outer_pool.install(|| {
-        with_decoder_threads(None, &ResolvedNativeDevice::Cpu, || {
+        with_decoder_threads(None, &ResolvedNativeDevice::Cpu, &mut |_| Ok(()), |_| {
             Ok(rayon::current_num_threads())
         })
     });
@@ -2797,4 +2799,34 @@ fn language_detection_picks_english_for_music_under_speech() {
         .filter(|word| word.chars().any(char::is_alphabetic))
         .count();
     assert!(words >= 10, "expected English words, got {text:?}");
+}
+
+#[test]
+fn decoder_progress_reaches_the_callers_thread_and_can_stop_the_run() {
+    let caller = std::thread::current().id();
+    for decoder_threads in [None, Some(2)] {
+        let mut seen = Vec::new();
+        let result = with_decoder_threads(
+            decoder_threads,
+            &ResolvedNativeDevice::Cpu,
+            &mut |fraction| {
+                assert_eq!(std::thread::current().id(), caller);
+                seen.push(fraction);
+                if fraction < 0.6 {
+                    Ok(())
+                } else {
+                    Err(crate::invalid_request("cancelled"))
+                }
+            },
+            |progress| {
+                for step in 1..=4 {
+                    progress(f64::from(step) / 4.0)?;
+                }
+                Ok(())
+            },
+        );
+
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(seen, [0.25, 0.5, 0.75]);
+    }
 }

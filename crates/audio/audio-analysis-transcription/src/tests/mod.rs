@@ -83,11 +83,16 @@ impl VoiceActivityDetector for FixedVadProvider {
 #[derive(Default)]
 struct RecordingObserver {
     events: Vec<TranscriptionPipelineEvent>,
+    progress: Vec<(String, f64)>,
 }
 
 impl TranscriptionPipelineObserver for RecordingObserver {
     fn observe(&mut self, event: TranscriptionPipelineEvent) {
         self.events.push(event);
+    }
+
+    fn stage_progress(&mut self, stage: &str, fraction: f64) {
+        self.progress.push((stage.to_string(), fraction));
     }
 }
 

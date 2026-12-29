@@ -956,6 +956,7 @@ fn native_pipeline_runs_alignment_before_diarization() {
     );
 }
 
+#[cfg(feature = "diarization")]
 #[test]
 fn spectral_diarization_reports_its_share_of_the_speech() {
     let audio = LoadedAudio {

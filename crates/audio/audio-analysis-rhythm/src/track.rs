@@ -21,8 +21,8 @@ use crate::track::beats::{
 };
 use crate::track::onset::{mean_at_frames, spectral_onset_features};
 use crate::track::tempo::{
-    estimate_tempo_candidates, low_band_weight, refine_candidate_periods, rescore_tempo_candidates,
-    summarize_tempo_map_bpm,
+    drifting_tempo_median, estimate_tempo_candidates, low_band_weight, refine_candidate_periods,
+    rescore_tempo_candidates,
 };
 
 /// Configuration for whole-track rhythm analysis.
@@ -239,6 +239,11 @@ pub fn analyze_rhythm_track(
         config.beat_tightness,
         config.tempo_candidate_count,
     );
+    // Beat tracking works in whole frames and stays anchored on the selected
+    // whole-frame lag; the refined periods are what the analysis reports.
+    let Some(anchor_bpm) = candidates.first().map(|candidate| candidate.bpm) else {
+        return Ok(empty_analysis(hop_seconds, features.structural_descriptors));
+    };
     refine_candidate_periods(
         &mut candidates,
         &features.novelty,
@@ -259,26 +264,18 @@ pub fn analyze_rhythm_track(
         .zip(&features.low_novelty)
         .map(|(mixed, low)| (1.0 - low_weight) * mixed + low_weight * low)
         .collect::<Vec<_>>();
-    let mut trajectory = infer_beat_trajectory(
-        &features,
-        &tracking_novelty,
-        frame_rate,
-        config,
-        selected.bpm,
-    );
-    let mut representative_bpm = summarize_tempo_map_bpm(&trajectory.tempo_map, selected.bpm);
-    if (representative_bpm - selected.bpm).abs() / selected.bpm > 0.025 {
+    let mut trajectory =
+        infer_beat_trajectory(&features, &tracking_novelty, frame_rate, config, anchor_bpm);
+    let mut drifting_bpm = drifting_tempo_median(&trajectory.tempo_map);
+    if let Some(median) =
+        drifting_bpm.filter(|median| (median - anchor_bpm).abs() / anchor_bpm > 0.025)
+    {
         // A drifting trajectory can expose an initial anchor in the wrong
         // octave near a track edge. Refine once from its robust central tempo;
         // local observations still own the changing beat periods.
-        trajectory = infer_beat_trajectory(
-            &features,
-            &tracking_novelty,
-            frame_rate,
-            config,
-            representative_bpm,
-        );
-        representative_bpm = summarize_tempo_map_bpm(&trajectory.tempo_map, representative_bpm);
+        trajectory =
+            infer_beat_trajectory(&features, &tracking_novelty, frame_rate, config, median);
+        drifting_bpm = drifting_tempo_median(&trajectory.tempo_map).or(Some(median));
     }
     let (phase, downbeat_confidence) = infer_downbeat_phase(
         &trajectory.beat_frames,
@@ -317,8 +314,11 @@ pub fn analyze_rhythm_track(
         + 0.15 * downbeat_confidence
         + 0.15 * path_confidence)
         .clamp(0.0, 1.0);
-    if tempo_evidence_beats(&features.novelty, frame_rate, representative_bpm)
-        < SHORT_EVIDENCE_BEATS
+    if tempo_evidence_beats(
+        &features.novelty,
+        frame_rate,
+        drifting_bpm.unwrap_or(anchor_bpm),
+    ) < SHORT_EVIDENCE_BEATS
         && candidate_margin < SHORT_EVIDENCE_MIN_MARGIN
     {
         // A few rubato notes cannot separate metrical levels: beat-path
@@ -331,7 +331,7 @@ pub fn analyze_rhythm_track(
     }
 
     Ok(TrackRhythmAnalysis {
-        bpm: Some(representative_bpm),
+        bpm: Some(drifting_bpm.unwrap_or(selected.bpm)),
         confidence,
         tempo_candidates: candidates,
         beats,

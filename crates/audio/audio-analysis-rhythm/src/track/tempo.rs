@@ -628,12 +628,14 @@ fn build_tempo_map(beat_frames: &[usize], timestamps: &[f64], novelty: &[f32]) -
         .collect()
 }
 
-pub(super) fn summarize_tempo_map_bpm(tempo_map: &[TempoPoint], fallback_bpm: f32) -> f32 {
+/// Trimmed median tempo of a map whose tempo drifts, `None` for a stable map:
+/// that one is represented by the selected global candidate.
+pub(super) fn drifting_tempo_median(tempo_map: &[TempoPoint]) -> Option<f32> {
     const MIN_DRIFT_POINTS: usize = 8;
     const MIN_DRIFT_RATIO: f32 = 1.15;
 
     if tempo_map.len() < MIN_DRIFT_POINTS {
-        return fallback_bpm;
+        return None;
     }
 
     let mut bpms = tempo_map
@@ -641,7 +643,7 @@ pub(super) fn summarize_tempo_map_bpm(tempo_map: &[TempoPoint], fallback_bpm: f3
         .filter_map(|point| (point.bpm.is_finite() && point.bpm > 0.0).then_some(point.bpm))
         .collect::<Vec<_>>();
     if bpms.len() < MIN_DRIFT_POINTS {
-        return fallback_bpm;
+        return None;
     }
 
     bpms.sort_by(f32::total_cmp);
@@ -650,15 +652,15 @@ pub(super) fn summarize_tempo_map_bpm(tempo_map: &[TempoPoint], fallback_bpm: f3
     let low = trimmed[0];
     let high = trimmed[trimmed.len() - 1];
     if high / low < MIN_DRIFT_RATIO {
-        return fallback_bpm;
+        return None;
     }
 
     let middle = trimmed.len() / 2;
-    if trimmed.len() % 2 == 0 {
+    Some(if trimmed.len() % 2 == 0 {
         (trimmed[middle - 1] + trimmed[middle]) * 0.5
     } else {
         trimmed[middle]
-    }
+    })
 }
 
 #[cfg(test)]
@@ -934,7 +936,7 @@ mod tests {
     }
 
     #[test]
-    fn stable_tempo_summary_preserves_global_candidate() {
+    fn stable_tempo_map_leaves_the_tempo_to_the_global_candidate() {
         let tempo_map = (0..16)
             .map(|index| TempoPoint {
                 timestamp_seconds: index as f64 * 0.5,
@@ -943,8 +945,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        let summary = summarize_tempo_map_bpm(&tempo_map, 125.0);
-        assert!((summary - 125.0).abs() < f32::EPSILON);
+        assert_eq!(drifting_tempo_median(&tempo_map), None);
     }
 
     #[test]
@@ -962,7 +963,7 @@ mod tests {
             confidence: 0.1,
         });
 
-        let summary = summarize_tempo_map_bpm(&tempo_map, 72.0);
+        let summary = drifting_tempo_median(&tempo_map).expect("drifting tempo map");
         assert!(summary > 96.0 && summary < 105.0, "summary={summary}");
     }
 }

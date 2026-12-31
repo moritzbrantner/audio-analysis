@@ -21,7 +21,8 @@ use crate::track::beats::{
 };
 use crate::track::onset::{mean_at_frames, spectral_onset_features};
 use crate::track::tempo::{
-    estimate_tempo_candidates, low_band_weight, rescore_tempo_candidates, summarize_tempo_map_bpm,
+    drifting_tempo_median, estimate_tempo_candidates, low_band_weight, refine_candidate_periods,
+    rescore_tempo_candidates,
 };
 
 /// Configuration for whole-track rhythm analysis.
@@ -230,13 +231,25 @@ pub fn analyze_rhythm_track(
         config.max_bpm,
         raw_count,
     );
-    let (candidates, candidate_margin) = rescore_tempo_candidates(
+    let (mut candidates, candidate_margin) = rescore_tempo_candidates(
         candidates,
         &features.novelty,
         &low_candidates,
         frame_rate,
         config.beat_tightness,
         config.tempo_candidate_count,
+    );
+    // Beat tracking works in whole frames and stays anchored on the selected
+    // whole-frame lag; the refined periods are what the analysis reports.
+    let Some(anchor_bpm) = candidates.first().map(|candidate| candidate.bpm) else {
+        return Ok(empty_analysis(hop_seconds, features.structural_descriptors));
+    };
+    refine_candidate_periods(
+        &mut candidates,
+        &features.novelty,
+        frame_rate,
+        config.min_bpm,
+        config.max_bpm,
     );
     let Some(selected) = candidates.first().copied() else {
         return Ok(empty_analysis(hop_seconds, features.structural_descriptors));
@@ -251,26 +264,18 @@ pub fn analyze_rhythm_track(
         .zip(&features.low_novelty)
         .map(|(mixed, low)| (1.0 - low_weight) * mixed + low_weight * low)
         .collect::<Vec<_>>();
-    let mut trajectory = infer_beat_trajectory(
-        &features,
-        &tracking_novelty,
-        frame_rate,
-        config,
-        selected.bpm,
-    );
-    let mut representative_bpm = summarize_tempo_map_bpm(&trajectory.tempo_map, selected.bpm);
-    if (representative_bpm - selected.bpm).abs() / selected.bpm > 0.025 {
+    let mut trajectory =
+        infer_beat_trajectory(&features, &tracking_novelty, frame_rate, config, anchor_bpm);
+    let mut drifting_bpm = drifting_tempo_median(&trajectory.tempo_map);
+    if let Some(median) =
+        drifting_bpm.filter(|median| (median - anchor_bpm).abs() / anchor_bpm > 0.025)
+    {
         // A drifting trajectory can expose an initial anchor in the wrong
         // octave near a track edge. Refine once from its robust central tempo;
         // local observations still own the changing beat periods.
-        trajectory = infer_beat_trajectory(
-            &features,
-            &tracking_novelty,
-            frame_rate,
-            config,
-            representative_bpm,
-        );
-        representative_bpm = summarize_tempo_map_bpm(&trajectory.tempo_map, representative_bpm);
+        trajectory =
+            infer_beat_trajectory(&features, &tracking_novelty, frame_rate, config, median);
+        drifting_bpm = drifting_tempo_median(&trajectory.tempo_map).or(Some(median));
     }
     let (phase, downbeat_confidence) = infer_downbeat_phase(
         &trajectory.beat_frames,
@@ -309,8 +314,11 @@ pub fn analyze_rhythm_track(
         + 0.15 * downbeat_confidence
         + 0.15 * path_confidence)
         .clamp(0.0, 1.0);
-    if tempo_evidence_beats(&features.novelty, frame_rate, representative_bpm)
-        < SHORT_EVIDENCE_BEATS
+    if tempo_evidence_beats(
+        &features.novelty,
+        frame_rate,
+        drifting_bpm.unwrap_or(anchor_bpm),
+    ) < SHORT_EVIDENCE_BEATS
         && candidate_margin < SHORT_EVIDENCE_MIN_MARGIN
     {
         // A few rubato notes cannot separate metrical levels: beat-path
@@ -323,7 +331,7 @@ pub fn analyze_rhythm_track(
     }
 
     Ok(TrackRhythmAnalysis {
-        bpm: Some(representative_bpm),
+        bpm: Some(drifting_bpm.unwrap_or(selected.bpm)),
         confidence,
         tempo_candidates: candidates,
         beats,
@@ -436,6 +444,60 @@ mod tests {
         assert!(!analysis.beats.is_empty());
         assert_eq!(analysis.tempo_map.len(), analysis.beats.len());
         assert!(!analysis.structural_descriptors.is_empty());
+    }
+
+    /// Four-on-the-floor kicks at an exact, constant tempo: every beat starts
+    /// at its own rounded sample, so no error accumulates over the track.
+    fn steady_kick_track(sample_rate: u32, bpm: f64, seconds: f64) -> Vec<f32> {
+        let rate = sample_rate as f64;
+        let mut samples = vec![0.0_f32; (seconds * rate) as usize];
+        let kick_samples = (0.12 * rate) as usize;
+        let mut beat = 0_usize;
+        loop {
+            let start = ((0.25 + beat as f64 * 60.0 / bpm) * rate).round() as usize;
+            if start + kick_samples > samples.len() {
+                break;
+            }
+            let amplitude = if beat % 4 == 0 { 0.9 } else { 0.7 };
+            for offset in 0..kick_samples {
+                let time = offset as f64 / rate;
+                // A falling sine with a short click on its attack.
+                let body = (std::f64::consts::TAU * (50.0 + 60.0 * (-time / 0.03).exp()) * time)
+                    .sin()
+                    * (-time / 0.035).exp();
+                let click = 0.3 * (-time / 0.0015).exp();
+                samples[start + offset] += (amplitude * (body + click)) as f32;
+            }
+            beat += 1;
+        }
+        samples
+    }
+
+    #[test]
+    fn steady_tempo_is_reported_below_the_resolution_of_one_analysis_frame() {
+        // With the default 512-sample hop one frame is about 1 BPM wide near
+        // 126 BPM, far more than a DJ can tolerate when matching two decks.
+        let mut misses = Vec::new();
+        for sample_rate in [48_000, 44_100] {
+            for expected in [122.0, 126.0, 127.5, 128.0, 140.0, 160.0, 174.0] {
+                let samples = steady_kick_track(sample_rate, expected, 30.0);
+                let analysis =
+                    analyze_rhythm_track(&samples, sample_rate, TrackRhythmConfig::default())
+                        .expect("steady kick analysis");
+                let bpm = analysis.bpm.expect("steady kick tempo");
+                // 174 BPM can lock to every third kick (#309). Which pulse
+                // level wins is not the subject here; its resolution is.
+                let level = if expected == 174.0 {
+                    (expected / bpm as f64).round()
+                } else {
+                    1.0
+                };
+                if (bpm as f64 * level - expected).abs() > 0.1 {
+                    misses.push(format!("{expected} BPM at {sample_rate} Hz reads {bpm:.3}"));
+                }
+            }
+        }
+        assert!(misses.is_empty(), "{misses:#?}");
     }
 
     #[test]

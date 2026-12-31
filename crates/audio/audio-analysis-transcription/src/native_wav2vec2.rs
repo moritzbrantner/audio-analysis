@@ -213,7 +213,6 @@ pub(crate) fn emit_wav2vec2_ctc_segments_with_load_observer(
     observe_load(Wav2Vec2ModelLoadEvent::End {
         duration_seconds: load_started.elapsed().as_secs_f64(),
     });
-    let mut segments = Vec::new();
     let audio_duration = request.audio.duration_seconds();
     let bounds = |segment: &media_core::TranscriptSegmentContract| {
         (
@@ -228,7 +227,7 @@ pub(crate) fn emit_wav2vec2_ctc_segments_with_load_observer(
         .map(bounds)
         .map(|(start, end)| end - start)
         .sum();
-    let mut finished_seconds = 0.0;
+    let mut lines = Vec::new();
     for segment in &request.transcript.segments {
         let (segment_start, segment_end) = bounds(segment);
         if !segment_start.is_finite()
@@ -240,12 +239,6 @@ pub(crate) fn emit_wav2vec2_ctc_segments_with_load_observer(
                 "transcript segment timing is outside audio range",
             ));
         }
-        if total_seconds > 0.0 {
-            observe_load(Wav2Vec2ModelLoadEvent::Progress(
-                finished_seconds / total_seconds,
-            ));
-        }
-        finished_seconds += segment_end - segment_start;
         let transcript_words = segment_words(segment);
         // A zero-length segment has no audio to align; keep it unaligned.
         if transcript_words.is_empty() || segment_end == segment_start {
@@ -259,28 +252,14 @@ pub(crate) fn emit_wav2vec2_ctc_segments_with_load_observer(
             .iter()
             .map(|character| character.token_id)
             .collect::<Vec<_>>();
-        let samples = slice_segment_samples(
-            &request.audio.samples,
-            request.audio.sample_rate,
-            request.audio.channels,
-            segment_start,
-            segment_end,
-        )?;
         // Audio shorter than the conv receptive field yields no CTC frame (a
         // zero-length tensor fails on CUDA); keep the segment unaligned.
-        if samples.len() < model.min_input_samples() {
+        if samples_between(request, segment_start, segment_end)?.len() < model.min_input_samples() {
             continue;
         }
-        let emissions = model.emit_log_probs(&samples)?;
-        let frame_seconds = (segment_end - segment_start) / emissions.len() as f64;
-        if !frame_seconds.is_finite() || frame_seconds <= 0.0 {
-            return Err(model_output_mismatch(
-                "wav2vec2 CTC frame timing is invalid",
-            ));
-        }
-        segments.push(Wav2Vec2CtcEmission {
+        lines.push(Wav2Vec2CtcEmission {
             segment_index: segment.index,
-            emissions,
+            emissions: Vec::new(),
             token_ids,
             chars: aligned_chars
                 .into_iter()
@@ -295,10 +274,140 @@ pub(crate) fn emit_wav2vec2_ctc_segments_with_load_observer(
             fallback_words,
             segment_start_seconds: segment_start,
             segment_end_seconds: segment_end,
-            frame_seconds,
+            frame_seconds: 0.0,
         });
     }
+
+    let mut segments = Vec::with_capacity(lines.len());
+    let mut finished_seconds = 0.0;
+    let mut heard_until = 0.0;
+    for stretch in stretches_of(lines) {
+        if total_seconds > 0.0 {
+            observe_load(Wav2Vec2ModelLoadEvent::Progress(f64::min(
+                finished_seconds / total_seconds,
+                1.0,
+            )));
+        }
+        finished_seconds += stretch
+            .iter()
+            .map(|line| line.segment_end_seconds - line.segment_start_seconds)
+            .sum::<f64>();
+        let first_start = stretch[0].segment_start_seconds;
+        let last_end = stretch
+            .iter()
+            .map(|line| line.segment_end_seconds)
+            .fold(first_start, f64::max);
+        let start = (first_start - STRETCH_MARGIN_SECONDS)
+            .max(heard_until)
+            .clamp(0.0, first_start);
+        let end = (last_end + STRETCH_MARGIN_SECONDS).min(audio_duration);
+        let (emissions, frame_seconds) = emit_between(&model, request, start, end)?;
+        if let Some(ranges) = line_frames(&stretch, &emissions)? {
+            for (mut line, (first, last)) in stretch.into_iter().zip(ranges) {
+                line.segment_start_seconds = start + first as f64 * frame_seconds;
+                line.segment_end_seconds = start + last as f64 * frame_seconds;
+                line.frame_seconds = frame_seconds;
+                line.emissions = emissions[first..last].to_vec();
+                heard_until = line.segment_end_seconds;
+                segments.push(line);
+            }
+            continue;
+        }
+        // More text than fits the stretch. Judge every segment by itself in its own time range.
+        for mut line in stretch {
+            (line.emissions, line.frame_seconds) = emit_between(
+                &model,
+                request,
+                line.segment_start_seconds,
+                line.segment_end_seconds,
+            )?;
+            segments.push(line);
+        }
+    }
     Ok(segments)
+}
+
+/// ASR times are rounded and can cut off words or miss them by seconds. Matching neighbouring
+/// segments together, in order, corrects that without mistaking one line's words for another's.
+const STRETCH_SECONDS: f64 = 30.0;
+const STRETCH_MARGIN_SECONDS: f64 = 1.0;
+
+fn stretches_of(lines: Vec<Wav2Vec2CtcEmission>) -> Vec<Vec<Wav2Vec2CtcEmission>> {
+    let mut stretches: Vec<Vec<Wav2Vec2CtcEmission>> = Vec::new();
+    for line in lines {
+        let start = line.segment_start_seconds;
+        match stretches.last_mut() {
+            Some(stretch)
+                if line.segment_end_seconds - stretch[0].segment_start_seconds
+                    <= STRETCH_SECONDS
+                    && stretch.last().is_some_and(|previous| {
+                        start >= previous.segment_start_seconds
+                            && start - previous.segment_end_seconds <= 2.0 * STRETCH_MARGIN_SECONDS
+                    }) =>
+            {
+                stretch.push(line)
+            }
+            _ => stretches.push(vec![line]),
+        }
+    }
+    stretches
+}
+
+/// Finds the frames of every line by matching all their text at once. The silence between two
+/// lines is shared. Returns nothing when the text cannot fit the frames.
+fn line_frames(
+    lines: &[Wav2Vec2CtcEmission],
+    emissions: &[Vec<f32>],
+) -> Result<Option<Vec<(usize, usize)>>> {
+    let token_ids = lines
+        .iter()
+        .flat_map(|line| line.token_ids.iter().copied())
+        .collect::<Vec<_>>();
+    if token_ids.len() > emissions.len() {
+        return Ok(None);
+    }
+    let blank_id = lines[0].blank_id;
+    let trellis = build_ctc_trellis(emissions, &token_ids, blank_id)?;
+    let path = backtrack_ctc(&trellis, emissions, &token_ids, blank_id)?;
+    let mut ranges = Vec::with_capacity(lines.len());
+    let mut token = 0;
+    let mut first = 0;
+    for line in lines {
+        token += line.token_ids.len();
+        let last_frame = path[token - 1].frame_index + 1;
+        let last = path.get(token).map_or(emissions.len(), |next| {
+            last_frame.midpoint(next.frame_index)
+        });
+        ranges.push((first, last));
+        first = last;
+    }
+    Ok(Some(ranges))
+}
+
+fn samples_between(request: &AlignmentRequest, start: f64, end: f64) -> Result<Vec<f32>> {
+    slice_segment_samples(
+        &request.audio.samples,
+        request.audio.sample_rate,
+        request.audio.channels,
+        start,
+        end,
+    )
+}
+
+fn emit_between(
+    model: &crate::native_wav2vec2_model::Wav2Vec2ForCtc,
+    request: &AlignmentRequest,
+    start: f64,
+    end: f64,
+) -> Result<(Vec<Vec<f32>>, f64)> {
+    let emissions = model.emit_log_probs(&samples_between(request, start, end)?)?;
+    let frame_seconds = (end - start) / emissions.len() as f64;
+    if !frame_seconds.is_finite() || frame_seconds <= 0.0 {
+        return Err(model_output_mismatch(
+            "wav2vec2 CTC frame timing is invalid",
+        ));
+    }
+    Ok((emissions, frame_seconds))
 }
 
 #[cfg(test)]
@@ -624,7 +733,10 @@ mod tests {
         std::fs::write(&path, minimal_tokenizer()).unwrap();
         let vocab = parse_ctc_vocabulary(&path, None).unwrap();
         let ids = normalized_text_to_token_ids("hello world!", &vocab).unwrap();
-        assert_eq!(ids, vec![1, 2, 3, 3, 4, 5, 6, 4, 7, 3, 8, usize::MAX]);
+        assert_eq!(
+            ids,
+            vec![1, 2, 3, 3, 4, 5, 6, 4, 7, 3, 8, crate::ctc::SILENT]
+        );
     }
 
     #[test]
@@ -736,6 +848,44 @@ mod tests {
             .all(|character| character.start_seconds.is_none()
                 && character.end_seconds.is_none()
                 && character.confidence.is_none()));
+    }
+
+    #[test]
+    fn neighbouring_lines_find_their_words_outside_their_own_times() {
+        let line =
+            |segment_index: u64, start: f64, end: f64, token_ids: Vec<usize>| Wav2Vec2CtcEmission {
+                segment_index,
+                emissions: Vec::new(),
+                token_ids,
+                chars: Vec::new(),
+                blank_id: 0,
+                transcript_words: Vec::new(),
+                fallback_words: Vec::new(),
+                segment_start_seconds: start,
+                segment_end_seconds: end,
+                frame_seconds: 0.0,
+            };
+        let lines = vec![line(1, 0.0, 1.0, vec![1]), line(2, 1.0, 2.0, vec![1, 2])];
+        let far = line(3, 9.0, 10.0, vec![1]);
+        let stretches = stretches_of(lines.iter().cloned().chain([far]).collect());
+        assert_eq!(
+            stretches.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+
+        let emissions = [0, 0, 0, 0, 1, 0, 0, 1, 2, 0]
+            .into_iter()
+            .map(|id| {
+                let mut row = vec![-7.0; 3];
+                row[id] = -0.01;
+                row
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            line_frames(&lines, &emissions).unwrap(),
+            Some(vec![(0, 6), (6, 10)])
+        );
+        assert_eq!(line_frames(&lines, &emissions[..2]).unwrap(), None);
     }
 
     #[test]

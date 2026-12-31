@@ -311,9 +311,14 @@ vocabulary, and preprocessor metadata. Tokenizer discovery accepts
 `tokenizer.json` and `vocab.json`; CTC blank resolution can use `pad_token_id`
 when tokenizer metadata does not name a pad token. Supported local
 `Wav2Vec2ForCTC` `model.safetensors` bundles execute through a private Candle
-implementation and feed native CTC trellis/backtracking. Unsupported
-architectures, stable-layer-norm configs, inconsistent positional-convolution
-weight-norm tensors, or other unsupported safetensors layouts return typed
+implementation and feed native CTC trellis/backtracking. The implementation
+covers post-norm models such as `wav2vec2-base-960h` and pre-norm
+(`do_stable_layer_norm`) models such as the XLSR family; a test compares both
+with values from Hugging Face. Segments that follow each other within two
+seconds are matched together, up to 30 seconds with a one-second margin, so
+words are found even when the ASR times cut them off. Punctuation the model
+does not know is silent and never extends a word. Unsupported architectures,
+inconsistent positional-convolution weight-norm tensors, or other unsupported safetensors layouts return typed
 errors instead of falling back to deterministic timing. The Debug-only
 `audio.transcription.alignmentBundlePlan` operation inspects local wav2vec2
 bundle layout metadata without model inference and reports architecture,
@@ -422,8 +427,7 @@ containing:
 - `model.safetensors`
 
 The real wav2vec2 smoke prints the alignment bundle layout report before
-execution. Stable-layer-norm bundles remain `unsupported_runtime` until that
-architecture path is implemented.
+execution.
 
 2026-06-10 validation update: `scripts/sync_model_bundles.sh` provisioned
 `facebook/wav2vec2-base-960h` under the ignored smoke model root. The ignored

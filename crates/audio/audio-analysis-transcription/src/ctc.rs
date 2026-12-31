@@ -10,6 +10,15 @@ pub struct CtcVocabulary {
     pub tokens: Vec<String>,
 }
 
+/// A letter or digit the model does not know. It is spoken, so it matches any sound.
+pub(crate) const UNKNOWN_SOUND: usize = usize::MAX;
+/// Punctuation the model does not know. It is silent, so it never decides when a word is heard.
+pub(crate) const SILENT: usize = usize::MAX - 1;
+/// Symbols that are read out, as in "50%".
+const SPOKEN_SYMBOLS: &str = "%&+=@#°$€£";
+/// How long the sound of a word can continue after its last recognized character.
+const MAX_WORD_TAIL_SECONDS: f64 = 0.2;
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CtcAlignedToken {
     pub token_id: usize,
@@ -68,7 +77,9 @@ pub(crate) fn normalize_text_to_aligned_chars(
         } else {
             character.to_string()
         };
-        let token_id = token_id(&vocab.tokens, &token).unwrap_or(usize::MAX);
+        let spoken = character.is_alphanumeric() || SPOKEN_SYMBOLS.contains(character);
+        let token_id =
+            token_id(&vocab.tokens, &token).unwrap_or(if spoken { UNKNOWN_SOUND } else { SILENT });
         chars.push(TokenizedAlignmentChar {
             char_index,
             character: lowered,
@@ -158,11 +169,13 @@ pub(crate) fn backtrack_ctc(
 }
 
 fn emission_token_score(frame: &[f32], token_id: usize, blank_id: usize) -> f32 {
-    if token_id == usize::MAX {
+    if token_id >= SILENT {
         frame
             .iter()
             .enumerate()
-            .filter(|(index, score)| *index != blank_id && score.is_finite())
+            .filter(|(index, score)| {
+                (token_id == SILENT || *index != blank_id) && score.is_finite()
+            })
             .map(|(_, score)| *score)
             .max_by(f32::total_cmp)
             .unwrap_or(f32::NEG_INFINITY)
@@ -211,6 +224,15 @@ pub(crate) fn tokens_to_segment_words(
         let token_len = ctc_word_token_len(word).max(1);
         let end_cursor = (cursor + token_len).min(tokens.len());
         let word_tokens = &tokens[cursor..end_cursor];
+        let heard = word_tokens
+            .iter()
+            .filter(|token| token.token_id != SILENT)
+            .collect::<Vec<_>>();
+        let word_tokens = if heard.is_empty() {
+            word_tokens.iter().collect()
+        } else {
+            heard
+        };
         let (start_seconds, end_seconds, confidence) =
             if let (Some(first), Some(last)) = (word_tokens.first(), word_tokens.last()) {
                 let start = segment_start + first.frame_index as f64 * frame_seconds;
@@ -261,7 +283,7 @@ fn extend_word_ends_to_delimiter_midpoints(words: &mut [AlignedWord]) {
         let next_start = words[index + 1].start_seconds;
         let end = words[index].end_seconds;
         if next_start > end {
-            words[index].end_seconds = end + (next_start - end) * 0.5;
+            words[index].end_seconds = end + ((next_start - end) * 0.5).min(MAX_WORD_TAIL_SECONDS);
         }
     }
 }
@@ -277,7 +299,7 @@ fn validate_emissions(emissions: &[Vec<f32>], blank_id: usize, token_ids: &[usiz
         || blank_id >= vocab_size
         || token_ids
             .iter()
-            .any(|token| *token != usize::MAX && *token >= vocab_size)
+            .any(|token| *token < SILENT && *token >= vocab_size)
         || emissions
             .iter()
             .any(|frame| frame.len() != vocab_size || frame.iter().any(|score| !score.is_finite()))

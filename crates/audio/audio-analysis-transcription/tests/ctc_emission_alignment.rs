@@ -45,6 +45,31 @@ fn public_emission_alignment_retains_words_and_segment_identity_with_model_timin
         .is_some_and(|value| value > 0.98 && value <= 1.0)));
 }
 
+#[test]
+fn punctuation_neither_stretches_a_word_nor_lowers_its_confidence() {
+    // "A" is heard, then noise the model takes for "B", which the final marks must not claim.
+    let emissions = [2, 0, 0, 0, 0, 0, 3, 0, 0, 0]
+        .into_iter()
+        .map(|id| {
+            let mut row = vec![-7.0; 4];
+            row[id] = -0.01;
+            row
+        })
+        .collect();
+    let aligned = align_ctc_emissions(CtcEmissionAlignmentRequest {
+        emissions,
+        text: "A...".into(),
+        end_seconds: 1.0,
+        ..minimal_request()
+    })
+    .unwrap();
+    assert_eq!(
+        (aligned[0].start_seconds, aligned[0].end_seconds),
+        (0.0, 0.1)
+    );
+    assert!(aligned[0].confidence.unwrap() > 0.98);
+}
+
 fn minimal_request() -> CtcEmissionAlignmentRequest {
     CtcEmissionAlignmentRequest {
         vocabulary: CtcVocabulary {

@@ -158,12 +158,6 @@ pub(crate) fn inspect_wav2vec2_bundle_layout(bundle: &Path) -> Result<Wav2Vec2La
     if let Err(error) = validate_model_type_and_architecture(&raw) {
         unsupported_reasons.push(error.to_string());
     }
-    if raw.do_stable_layer_norm == Some(true) {
-        unsupported_reasons.push(
-            "unsupported_runtime: unsupported wav2vec2 config do_stable_layer_norm=true; stable layer norm execution is not implemented"
-                .to_string(),
-        );
-    }
     match raw.feat_extract_norm.as_deref() {
         Some("group") | Some("layer") | None => {}
         Some(other) => unsupported_reasons.push(format!(
@@ -206,11 +200,6 @@ pub(crate) fn inspect_wav2vec2_bundle_layout(bundle: &Path) -> Result<Wav2Vec2La
 pub(crate) fn parse_wav2vec2_ctc_config(path: &Path) -> Result<Wav2Vec2CtcConfig> {
     let raw = parse_raw_wav2vec2_config(path)?;
     validate_model_type_and_architecture(&raw)?;
-    if raw.do_stable_layer_norm == Some(true) {
-        return Err(unsupported_runtime(
-            "unsupported wav2vec2 config do_stable_layer_norm=true; stable layer norm execution is not implemented",
-        ));
-    }
     let vocab_size = raw
         .vocab_size
         .ok_or_else(|| invalid_request("wav2vec2 config missing vocab_size"))?;
@@ -716,36 +705,6 @@ mod tests {
     }
 
     #[test]
-    fn stable_layer_norm_config_reports_clear_unsupported_runtime_until_implemented() {
-        let temp = tempfile::tempdir().unwrap();
-        write_valid_bundle(temp.path(), false);
-        std::fs::write(
-            temp.path().join("config.json"),
-            serde_json::json!({
-                "model_type": "wav2vec2",
-                "architectures": ["Wav2Vec2ForCTC"],
-                "vocab_size": 10,
-                "hidden_size": 1,
-                "num_hidden_layers": 0,
-                "num_attention_heads": 1,
-                "conv_dim": [1],
-                "conv_stride": [1],
-                "conv_kernel": [1],
-                "do_stable_layer_norm": true
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let error = parse_wav2vec2_ctc_config(&temp.path().join("config.json"))
-            .unwrap_err()
-            .to_string();
-
-        assert!(error.contains("unsupported_runtime"));
-        assert!(error.contains("do_stable_layer_norm"));
-    }
-
-    #[test]
     fn wav2vec2_preprocessor_accepts_16khz() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("preprocessor_config.json");
@@ -813,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn wav2vec2_layout_report_flags_stable_layer_norm() {
+    fn wav2vec2_layout_report_supports_stable_layer_norm() {
         let temp = tempfile::tempdir().unwrap();
         write_tiny_bundle(temp.path());
         std::fs::write(
@@ -837,11 +796,7 @@ mod tests {
         let report = inspect_wav2vec2_bundle_layout(temp.path()).unwrap();
 
         assert!(report.do_stable_layer_norm);
-        assert!(report
-            .unsupported_reasons
-            .iter()
-            .any(|reason| reason.contains("unsupported_runtime")
-                && reason.contains("do_stable_layer_norm")));
+        assert!(report.unsupported_reasons.is_empty());
     }
 
     #[test]

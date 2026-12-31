@@ -17,6 +17,7 @@ pub(crate) struct Wav2Vec2ForCtc {
     feature_projection_norm: LayerNorm,
     feature_projection: Linear,
     pos_conv: Option<Conv1d>,
+    feature_activation: Activation,
     encoder_layers: Vec<EncoderLayer>,
     encoder_norm: Option<LayerNorm>,
     lm_head: Linear,
@@ -198,6 +199,7 @@ impl Wav2Vec2ForCtc {
             feature_projection_norm,
             feature_projection,
             pos_conv,
+            feature_activation: activation,
             encoder_layers,
             encoder_norm,
             lm_head,
@@ -277,13 +279,22 @@ impl Wav2Vec2ForCtc {
                 }
                 std::cmp::Ordering::Equal => positional,
             };
+            let positional = self
+                .feature_activation
+                .forward(&positional)
+                .map_err(candle_mismatch)?;
             hidden = hidden.broadcast_add(&positional).map_err(candle_mismatch)?;
         }
 
-        for layer in &self.encoder_layers {
-            hidden = layer.forward(&hidden).map_err(candle_mismatch)?;
+        // Pre-norm checkpoints normalize once after the layers, all others once before them.
+        let pre_norm = self.config.do_stable_layer_norm;
+        if let (false, Some(norm)) = (pre_norm, &self.encoder_norm) {
+            hidden = norm.forward(&hidden).map_err(candle_mismatch)?;
         }
-        if let Some(norm) = &self.encoder_norm {
+        for layer in &self.encoder_layers {
+            hidden = layer.forward(&hidden, pre_norm).map_err(candle_mismatch)?;
+        }
+        if let (true, Some(norm)) = (pre_norm, &self.encoder_norm) {
             hidden = norm.forward(&hidden).map_err(candle_mismatch)?;
         }
         let logits = self.lm_head.forward(&hidden).map_err(candle_mismatch)?;
@@ -306,7 +317,15 @@ impl Wav2Vec2ForCtc {
 }
 
 impl EncoderLayer {
-    fn forward(&self, xs: &Tensor) -> candle_core::Result<Tensor> {
+    fn forward(&self, xs: &Tensor, pre_norm: bool) -> candle_core::Result<Tensor> {
+        if pre_norm {
+            let attention = self.attention.forward(&self.layer_norm.forward(xs)?)?;
+            let hidden = xs.broadcast_add(&attention)?;
+            let feed_forward = self
+                .feed_forward
+                .forward(&self.final_layer_norm.forward(&hidden)?)?;
+            return hidden.broadcast_add(&feed_forward);
+        }
         let residual = xs;
         let attention = self.attention.forward(xs)?;
         let hidden = residual.broadcast_add(&attention)?;
@@ -600,4 +619,48 @@ fn tensor_exists(tensors: &HashMap<String, Tensor>, name: &str) -> bool {
 
 fn candle_mismatch(error: candle_core::Error) -> media_core::DetectError {
     model_output_mismatch(format!("wav2vec2 Candle execution failed: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_wav2vec2_bundle::parse_wav2vec2_ctc_config;
+
+    /// The expected values come from Hugging Face, see `tests/fixtures/wav2vec2/generate.py`.
+    #[test]
+    fn log_probabilities_match_the_reference_implementation() {
+        let samples = (0..200)
+            .map(|index| ((index * 37) % 101) as f32 / 101.0 - 0.5)
+            .collect::<Vec<_>>();
+        for layout in ["post_norm", "pre_norm"] {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/wav2vec2")
+                .join(layout);
+            let model = Wav2Vec2ForCtc::load(
+                &root.join("model.safetensors"),
+                parse_wav2vec2_ctc_config(&root.join("config.json")).unwrap(),
+                Wav2Vec2PreprocessorConfig {
+                    sampling_rate: Some(16_000),
+                    do_normalize: Some(false),
+                    return_attention_mask: None,
+                },
+                Device::Cpu,
+            )
+            .unwrap();
+            let expected: Vec<Vec<f32>> = serde_json::from_str(
+                &std::fs::read_to_string(root.join("log_probs.json")).unwrap(),
+            )
+            .unwrap();
+
+            let found = model.emit_log_probs(&samples).unwrap();
+
+            assert_eq!(found.len(), expected.len(), "{layout}");
+            for (found, expected) in found.iter().flatten().zip(expected.iter().flatten()) {
+                assert!(
+                    (found - expected).abs() < 1e-3,
+                    "{layout}: {found} {expected}"
+                );
+            }
+        }
+    }
 }

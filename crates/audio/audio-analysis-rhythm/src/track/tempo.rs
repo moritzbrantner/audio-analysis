@@ -122,6 +122,131 @@ pub(super) fn rescore_tempo_candidates(
     (candidates, evidence_margin)
 }
 
+/// Harmonics of the beat rate whose periodicity votes for the refined period.
+const PERIOD_HARMONICS: usize = 4;
+/// Search points per null-to-peak width of the highest harmonic's spectral lobe.
+const PERIOD_SEARCH_DENSITY: usize = 4;
+
+/// Moves each ranked candidate off its whole-frame autocorrelation lag onto
+/// the period the whole envelope supports, at most one frame away and inside
+/// the configured tempo range.
+///
+/// A lag is a whole number of analysis frames, which near 126 BPM is a step of
+/// about 1 BPM for a 512-sample hop. The length of the track resolves far
+/// finer steps. Ranking is decided before this: only `bpm` changes.
+pub(super) fn refine_candidate_periods(
+    candidates: &mut [TempoCandidate],
+    novelty: &[f32],
+    frame_rate: f32,
+    min_bpm: f32,
+    max_bpm: f32,
+) {
+    let frames_per_minute = 60.0 * f64::from(frame_rate);
+    for candidate in candidates {
+        let lag = (frames_per_minute / f64::from(candidate.bpm)).round();
+        let shortest = (frames_per_minute / f64::from(max_bpm)).max(lag - 1.0);
+        let longest = (frames_per_minute / f64::from(min_bpm)).min(lag + 1.0);
+        if let Some(period) = refine_period(novelty, lag as usize, shortest, longest) {
+            candidate.bpm = ((frames_per_minute / period) as f32).clamp(min_bpm, max_bpm);
+        }
+    }
+}
+
+/// Period in frames, between `shortest` and `longest`, that maximizes the
+/// harmonic-sum periodogram of `novelty`: the summed spectral power at the
+/// beat rate and its first harmonics, the maximum-likelihood period of a
+/// periodic signal in noise. Its resolution grows with the length of the
+/// envelope instead of being one frame.
+///
+/// The envelope is cut into blocks of one coarse period. Bin `k` of a block's
+/// DFT is harmonic `k` shifted to zero frequency and averaged over the block
+/// (a zoom transform), so the search only has to follow how each bin's phase
+/// advances from block to block.
+fn refine_period(novelty: &[f32], lag: usize, shortest: f64, longest: f64) -> Option<f64> {
+    use std::f64::consts::TAU;
+
+    let harmonics = PERIOD_HARMONICS.min(lag / 4);
+    if harmonics == 0 || shortest >= longest {
+        return None;
+    }
+    let blocks = novelty.len() / lag;
+    if blocks < 2 {
+        return None;
+    }
+
+    let turn = (0..lag)
+        .map(|offset| (TAU * offset as f64 / lag as f64).sin_cos())
+        .collect::<Vec<_>>();
+    // `bins[(k - 1) * blocks + block]` is DFT bin `k` of that block.
+    let mut bins = vec![(0.0_f64, 0.0_f64); harmonics * blocks];
+    for (block, frames) in novelty.chunks_exact(lag).enumerate() {
+        for (offset, value) in frames.iter().enumerate() {
+            if *value == 0.0 {
+                continue;
+            }
+            let value = f64::from(*value);
+            for harmonic in 1..=harmonics {
+                let (sin, cos) = turn[harmonic * offset % lag];
+                let bin = &mut bins[(harmonic - 1) * blocks + block];
+                bin.0 += value * cos;
+                bin.1 -= value * sin;
+            }
+        }
+    }
+
+    // Phase by which the beat rate of `period` advances over one block.
+    let advance = |period: f64| TAU * (lag as f64 / period - 1.0);
+    let first = advance(longest);
+    let steps = ((advance(shortest) - first) * (PERIOD_SEARCH_DENSITY * harmonics * blocks) as f64
+        / TAU)
+        .ceil()
+        .max(1.0) as usize;
+    let step = (advance(shortest) - first) / steps as f64;
+    let power = (0..=steps)
+        .map(|index| {
+            let advance = first + index as f64 * step;
+            bins.chunks_exact(blocks)
+                .zip(1..)
+                .map(|(harmonic_bins, harmonic)| {
+                    let (sin, cos) = (f64::from(harmonic) * advance).sin_cos();
+                    // Horner's rule for the sum of `bin * e^(-i * block * harmonic * advance)`.
+                    let (real, imaginary) =
+                        harmonic_bins
+                            .iter()
+                            .rev()
+                            .fold((0.0, 0.0), |(real, imaginary), bin| {
+                                (
+                                    real * cos + imaginary * sin + bin.0,
+                                    imaginary * cos - real * sin + bin.1,
+                                )
+                            });
+                    real * real + imaginary * imaginary
+                })
+                .sum::<f64>()
+        })
+        .collect::<Vec<_>>();
+
+    let (best, strongest) = power
+        .iter()
+        .enumerate()
+        .max_by(|(_, left), (_, right)| left.total_cmp(right))?;
+    if *strongest <= 0.0 {
+        return None;
+    }
+    // A parabola through the strongest point and its neighbours places the
+    // maximum between search points.
+    let mut position = best as f64;
+    if best > 0 && best < steps {
+        let (left, right) = (power[best - 1], power[best + 1]);
+        let curvature = left - 2.0 * strongest + right;
+        if curvature < 0.0 {
+            position += 0.5 * (left - right) / curvature;
+        }
+    }
+    let period = lag as f64 / (1.0 + (first + position * step) / TAU);
+    Some(period.clamp(shortest, longest))
+}
+
 pub(super) fn low_band_weight(candidates: &[TempoCandidate]) -> f32 {
     0.60 * candidates
         .iter()
@@ -549,6 +674,74 @@ mod tests {
         assert!(candidates
             .iter()
             .any(|candidate| (candidate.bpm - 120.0).abs() < 1.0));
+    }
+
+    /// One pulse per beat on the nearest whole frame, as an onset envelope
+    /// records a beat period that is not a whole number of frames.
+    fn fractional_pulse_envelope(period: f64, frame_count: usize) -> Vec<f32> {
+        let mut values = vec![0.0; frame_count];
+        for beat in 0.. {
+            let frame = (3.0 + beat as f64 * period).round() as usize;
+            let Some(value) = values.get_mut(frame) else {
+                break;
+            };
+            *value = if beat % 4 == 0 { 1.0 } else { 0.7 };
+        }
+        values
+    }
+
+    #[test]
+    fn refined_period_resolves_a_fraction_of_a_frame() {
+        // 126, 122 and 174 BPM at 93.75 frames per second, and a whole lag.
+        for period in [44.642_857, 46.106_557, 32.327_586, 45.0] {
+            let novelty = fractional_pulse_envelope(period, 3_750);
+            let lag = period.round();
+            let refined = refine_period(&novelty, lag as usize, lag - 1.0, lag + 1.0)
+                .expect("periodic envelope");
+            assert!(
+                (refined - period).abs() < 0.005,
+                "period={period}, refined={refined}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_envelope_shorter_than_two_periods_keeps_its_lag() {
+        let novelty = fractional_pulse_envelope(44.6, 80);
+        assert_eq!(refine_period(&novelty, 45, 44.0, 46.0), None);
+    }
+
+    #[test]
+    fn refined_candidates_keep_rank_scores_and_the_configured_range() {
+        // 222.2 BPM at 100 frames per second lies above the 220 BPM limit;
+        // its lag-28 candidate may move towards the limit but not beyond it.
+        let novelty = fractional_pulse_envelope(27.0, 2_400);
+        let candidate = |bpm: f32, score: f32| TempoCandidate {
+            bpm,
+            score,
+            autocorrelation_score: score,
+            beat_support: score,
+        };
+        let coarse = [
+            candidate(6_000.0 / 28.0, 0.9),
+            candidate(6_000.0 / 54.0, 0.8),
+        ];
+        let mut refined = coarse;
+        refine_candidate_periods(&mut refined, &novelty, 100.0, 55.0, 220.0);
+
+        assert!(
+            refined[0].bpm > coarse[0].bpm && refined[0].bpm <= 220.0,
+            "{refined:?}"
+        );
+        assert!(
+            (refined[1].bpm - 6_000.0 / 54.0).abs() < 0.01,
+            "{refined:?}"
+        );
+        for (refined, coarse) in refined.iter().zip(&coarse) {
+            assert_eq!(refined.score, coarse.score);
+            assert_eq!(refined.autocorrelation_score, coarse.autocorrelation_score);
+            assert_eq!(refined.beat_support, coarse.beat_support);
+        }
     }
 
     #[test]

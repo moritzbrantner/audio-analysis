@@ -12,7 +12,7 @@ Onset, tempo, beat, downbeat, and rhythmic-section analysis for music and media 
 
 1. Hann-window STFT analysis through `audio-analysis-core::spectral`.
 2. Log-compressed, frequency-weighted spectral flux with local adaptive whitening.
-3. Ranked tempo candidates from mixed-envelope autocorrelation and beat-path support, with independent low-band pulse-family evidence weighted by its periodicity. Alternative candidates remain visible so half/double-tempo ambiguity is not hidden; lag bounds keep candidates inside the configured BPM range.
+3. Ranked tempo candidates from mixed-envelope autocorrelation and beat-path support, with independent low-band pulse-family evidence weighted by its periodicity. Alternative candidates remain visible so half/double-tempo ambiguity is not hidden; lag bounds keep candidates inside the configured BPM range. Ranking uses whole-frame lags. Each retained candidate then moves, by at most one frame and never out of the configured range, to the period that maximizes the harmonic-sum periodogram of the whole envelope (spectral power at the beat rate and its next three harmonics). The reported BPM of a steady track is therefore as exact as the length of the track allows, not one hop: a 512-sample hop alone is a step of about 1 BPM near 126 BPM.
 4. A variable-tempo path with a soft global anchor prior, then dynamic-programming beat tracking using the retained pulse evidence.
 5. Four-beat bar-phase inference from transient and low-frequency beat accents.
 
@@ -134,7 +134,9 @@ descriptors in addition to the PCM and transform workspace.
 
 Tempo scoring compares each of L admissible lags against up to F frames.
 It sorts P local peaks before rescoring selected paths. The global search
-requests at most 24 raw candidates. Local trajectory transitions can compare
+requests at most 24 raw candidates. Refining a retained candidate
+reads the F novelty values once, then searches O(F / lag²) periods over F / lag
+per-period sums for each of four harmonics. Local trajectory transitions can compare
 every candidate in adjacent blocks, quadratic in candidates per block.
 Section means use two binary searches on ordered frame timestamps and visit
 only the K descriptors in the half-open interval, O(log F + K). Labeling S

@@ -21,8 +21,8 @@ use crate::track::beats::{
 };
 use crate::track::onset::{mean_at_frames, spectral_onset_features};
 use crate::track::tempo::{
-    drifting_tempo_median, estimate_tempo_candidates, low_band_weight, refine_candidate_periods,
-    rescore_tempo_candidates,
+    drifting_tempo_median, estimate_tempo_candidates, low_band_weight,
+    measure_strength_at_refined_periods, refine_candidate_periods, rescore_tempo_candidates,
 };
 
 /// Configuration for whole-track rhythm analysis.
@@ -97,7 +97,8 @@ pub struct TempoCandidate {
     pub bpm: f32,
     /// Score combining octave-family periodicity, beat-path support, and a mild tactus prior.
     pub score: f32,
-    /// Normalized onset-envelope autocorrelation support.
+    /// Normalized onset-envelope autocorrelation at the candidate's period,
+    /// read between whole-frame lags.
     pub autocorrelation_score: f32,
     /// Support from the candidate's actual dynamic-programming beat path.
     pub beat_support: f32,
@@ -217,24 +218,43 @@ pub fn analyze_rhythm_track(
 
     let frame_rate = sample_rate as f32 / config.hop_size as f32;
     let raw_count = config.tempo_candidate_count.saturating_mul(3).min(24);
-    let candidates = estimate_tempo_candidates(
+    let mut candidates = estimate_tempo_candidates(
         &features.novelty,
         frame_rate,
         config.min_bpm,
         config.max_bpm,
         raw_count,
     );
-    let low_candidates = estimate_tempo_candidates(
+    let mut low_candidates = estimate_tempo_candidates(
         &features.low_novelty,
         frame_rate,
         config.min_bpm,
         config.max_bpm,
         raw_count,
     );
+    // The low band's share of the ranking is also its share of the envelope
+    // that the beat tracker follows. It is taken at whole-frame lags, so the
+    // tracker's envelope does not depend on how the candidates are measured.
+    let low_weight = low_band_weight(&low_candidates);
+    // Ranking compares the hypotheses between lags: at whole lags a beat that
+    // is not a whole number of frames loses against its own multiples.
+    for (hypotheses, envelope) in [
+        (&mut candidates, &features.novelty),
+        (&mut low_candidates, &features.low_novelty),
+    ] {
+        measure_strength_at_refined_periods(
+            hypotheses,
+            envelope,
+            frame_rate,
+            config.min_bpm,
+            config.max_bpm,
+        );
+    }
     let (mut candidates, candidate_margin) = rescore_tempo_candidates(
         candidates,
         &features.novelty,
         &low_candidates,
+        low_weight,
         frame_rate,
         config.beat_tightness,
         config.tempo_candidate_count,
@@ -255,7 +275,6 @@ pub fn analyze_rhythm_track(
         return Ok(empty_analysis(hop_seconds, features.structural_descriptors));
     };
 
-    let low_weight = low_band_weight(&low_candidates);
     // Use the same independent pulse evidence for observable beat positions;
     // correcting only the reported BPM would leave the tracker on subdivisions.
     let tracking_novelty = features
@@ -446,19 +465,25 @@ mod tests {
         assert!(!analysis.structural_descriptors.is_empty());
     }
 
-    /// Four-on-the-floor kicks at an exact, constant tempo: every beat starts
-    /// at its own rounded sample, so no error accumulates over the track.
-    fn steady_kick_track(sample_rate: u32, bpm: f64, seconds: f64) -> Vec<f32> {
+    /// Kicks at an exact, constant rate: every kick starts at its own rounded
+    /// sample, so no error accumulates over the track. `amplitude` gives the
+    /// level of each kick by its index.
+    fn kick_track(
+        sample_rate: u32,
+        kicks_per_minute: f64,
+        seconds: f64,
+        amplitude: impl Fn(usize) -> f64,
+    ) -> Vec<f32> {
         let rate = sample_rate as f64;
         let mut samples = vec![0.0_f32; (seconds * rate) as usize];
         let kick_samples = (0.12 * rate) as usize;
-        let mut beat = 0_usize;
+        let mut kick = 0_usize;
         loop {
-            let start = ((0.25 + beat as f64 * 60.0 / bpm) * rate).round() as usize;
+            let start = ((0.25 + kick as f64 * 60.0 / kicks_per_minute) * rate).round() as usize;
             if start + kick_samples > samples.len() {
                 break;
             }
-            let amplitude = if beat % 4 == 0 { 0.9 } else { 0.7 };
+            let amplitude = amplitude(kick);
             for offset in 0..kick_samples {
                 let time = offset as f64 / rate;
                 // A falling sine with a short click on its attack.
@@ -468,38 +493,99 @@ mod tests {
                 let click = 0.3 * (-time / 0.0015).exp();
                 samples[start + offset] += (amplitude * (body + click)) as f32;
             }
-            beat += 1;
+            kick += 1;
         }
         samples
+    }
+
+    /// Four-on-the-floor kicks: every beat carries one, the first of each bar
+    /// a little louder.
+    fn steady_kick_track(sample_rate: u32, bpm: f64, seconds: f64) -> Vec<f32> {
+        kick_track(sample_rate, bpm, seconds, |beat| {
+            if beat % 4 == 0 {
+                0.9
+            } else {
+                0.7
+            }
+        })
+    }
+
+    /// Compound metre: every third kick is a beat, the two between are a
+    /// fraction `weak` as loud.
+    fn triplet_kick_track(sample_rate: u32, beat_bpm: f64, seconds: f64, weak: f64) -> Vec<f32> {
+        kick_track(sample_rate, 3.0 * beat_bpm, seconds, |kick| {
+            if kick % 3 == 0 {
+                0.9
+            } else {
+                0.9 * weak
+            }
+        })
+    }
+
+    /// Tempos of `tracks` that the analysis does not report within 0.1 BPM,
+    /// each with what it reports instead.
+    fn tempo_misses(tracks: impl IntoIterator<Item = (u32, f64, Vec<f32>)>) -> Vec<String> {
+        tracks
+            .into_iter()
+            .filter_map(|(sample_rate, expected, samples)| {
+                let analysis =
+                    analyze_rhythm_track(&samples, sample_rate, TrackRhythmConfig::default())
+                        .expect("kick track analysis");
+                let bpm = analysis.bpm.expect("kick track tempo");
+                ((f64::from(bpm) - expected).abs() > 0.1)
+                    .then(|| format!("{expected} BPM at {sample_rate} Hz reads {bpm:.3}"))
+            })
+            .collect()
     }
 
     #[test]
     fn steady_tempo_is_reported_below_the_resolution_of_one_analysis_frame() {
         // With the default 512-sample hop one frame is about 1 BPM wide near
         // 126 BPM, far more than a DJ can tolerate when matching two decks.
-        let mut misses = Vec::new();
-        for sample_rate in [48_000, 44_100] {
-            for expected in [122.0, 126.0, 127.5, 128.0, 140.0, 160.0, 174.0] {
-                let samples = steady_kick_track(sample_rate, expected, 30.0);
-                let analysis =
-                    analyze_rhythm_track(&samples, sample_rate, TrackRhythmConfig::default())
-                        .expect("steady kick analysis");
-                let bpm = analysis.bpm.expect("steady kick tempo");
-                // 174 BPM can lock to every third kick (#309). Which pulse
-                // level wins is not the subject here; its resolution is.
-                let level = if expected == 174.0 {
-                    (expected / bpm as f64).round()
-                } else {
-                    1.0
-                };
-                if (bpm as f64 * level - expected).abs() > 0.1 {
-                    misses.push(format!("{expected} BPM at {sample_rate} Hz reads {bpm:.3}"));
-                }
-            }
-        }
+        let misses = tempo_misses([48_000, 44_100].into_iter().flat_map(|sample_rate| {
+            [87.0, 93.0, 122.0, 126.0, 127.5, 128.0, 140.0, 160.0, 186.0]
+                .into_iter()
+                .map(move |bpm| (sample_rate, bpm, steady_kick_track(sample_rate, bpm, 30.0)))
+        }));
         assert!(misses.is_empty(), "{misses:#?}");
     }
 
+    #[test]
+    fn a_kick_on_every_beat_is_not_read_at_a_fraction_of_its_tempo() {
+        // One beat of these fast tempos lies between two frames while three
+        // beats are nearly a whole number of them, so every third kick used
+        // to repeat more strongly than every kick (#309). At 68 and 76 BPM a
+        // side lobe of the beat's own peak competes with it.
+        let tempos = [
+            (48_000, [174.0, 192.0, 196.0].as_slice()),
+            (44_100, [68.0, 76.0, 174.0, 176.0, 194.0, 196.0].as_slice()),
+        ];
+        let misses = tempo_misses(tempos.into_iter().flat_map(|(sample_rate, tempos)| {
+            tempos.iter().map(move |bpm| {
+                (
+                    sample_rate,
+                    *bpm,
+                    steady_kick_track(sample_rate, *bpm, 40.0),
+                )
+            })
+        }));
+        assert!(misses.is_empty(), "{misses:#?}");
+    }
+
+    #[test]
+    fn a_compound_metre_keeps_the_beat_of_its_strong_pulse() {
+        // Two quieter kicks between the beats, as in 12/8: the tempo is that
+        // of the strong pulse, a third of the rate of all kicks.
+        let misses = tempo_misses([48_000, 44_100].into_iter().flat_map(|sample_rate| {
+            [(58.0, 0.5), (62.0, 0.3), (66.0, 0.5)]
+                .into_iter()
+                .map(move |(beat, weak)| {
+                    let samples = triplet_kick_track(sample_rate, beat, 30.0, weak);
+                    (sample_rate, beat, samples)
+                })
+        }));
+        assert!(misses.is_empty(), "{misses:#?}");
+    }
     #[test]
     fn whole_track_bpm_represents_an_accelerating_pcm_beat_schedule() {
         let sample_rate = 8_000;

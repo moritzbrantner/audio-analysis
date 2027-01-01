@@ -31,21 +31,12 @@ pub(super) fn estimate_tempo_candidates(
     if min_lag > max_lag {
         return Vec::new();
     }
-    let total_energy = novelty.iter().map(|value| value * value).sum::<f32>();
-    if total_energy <= f32::EPSILON {
+    let Some(energy) = envelope_energy(novelty) else {
         return Vec::new();
-    }
+    };
 
     let scored = (min_lag..=max_lag)
-        .map(|lag| {
-            let support = novelty
-                .iter()
-                .skip(lag)
-                .zip(novelty.iter())
-                .map(|(right, left)| right * left)
-                .sum::<f32>();
-            (lag, (support / total_energy).clamp(0.0, 1.0))
-        })
+        .map(|lag| (lag, autocorrelation(novelty, lag, energy)))
         .collect::<Vec<_>>();
 
     let mut peaks = Vec::new();
@@ -83,24 +74,112 @@ pub(super) fn estimate_tempo_candidates(
     selected
 }
 
+fn envelope_energy(novelty: &[f32]) -> Option<f32> {
+    let energy = novelty.iter().map(|value| value * value).sum::<f32>();
+    (energy > f32::EPSILON).then_some(energy)
+}
+
+/// Share of the envelope's energy that repeats after `lag` frames.
+fn autocorrelation(novelty: &[f32], lag: usize, energy: f32) -> f32 {
+    let support = novelty
+        .iter()
+        .skip(lag)
+        .zip(novelty.iter())
+        .map(|(right, left)| right * left)
+        .sum::<f32>();
+    (support / energy).clamp(0.0, 1.0)
+}
+
+/// Replaces each candidate's autocorrelation at its whole-frame lag by the
+/// autocorrelation at its refined period, see [`refined_period`].
+///
+/// A beat that is not a whole number of frames divides its autocorrelation
+/// between the two lags around it, so the value at either lag undersells it.
+/// At 174 BPM and 93.75 frames per second one beat is 32.33 frames, but three
+/// beats are 96.98: measured at whole lags, every third kick of a steady kick
+/// track repeats more strongly than every kick.
+///
+/// The value is read at the period the whole envelope supports, not at the
+/// summit of a curve fitted to the three lags: a summit is never below the
+/// middle lag, which would raise every weak candidate a little.
+pub(super) fn measure_strength_at_refined_periods(
+    candidates: &mut [TempoCandidate],
+    novelty: &[f32],
+    frame_rate: f32,
+    min_bpm: f32,
+    max_bpm: f32,
+) {
+    let Some(energy) = envelope_energy(novelty) else {
+        return;
+    };
+    for candidate in candidates {
+        let Some((lag, period)) =
+            refined_period(novelty, frame_rate, candidate.bpm, min_bpm, max_bpm)
+        else {
+            continue;
+        };
+        let [before, at, after] =
+            [lag - 1, lag, lag + 1].map(|lag| autocorrelation(novelty, lag, energy));
+        let strength =
+            autocorrelation_between_lags(before, at, after, (period - lag as f64) as f32);
+        candidate.score = strength;
+        candidate.autocorrelation_score = strength;
+    }
+}
+
+/// Autocorrelation `offset` lags beside the middle one of three neighbouring
+/// lags: the Gaussian through the three, the three-point estimator for a
+/// sampled correlation peak.
+///
+/// Pulses one period apart lie at one of the two lags around that period, so
+/// those two together bound the result. The bound also decides where the
+/// Gaussian cannot: it grows without limit as the lag on the far side
+/// approaches zero, and none passes through zero.
+fn autocorrelation_between_lags(before: f32, middle: f32, after: f32, offset: f32) -> f32 {
+    let (towards, away) = if offset < 0.0 {
+        (before, after)
+    } else {
+        (after, before)
+    };
+    if middle <= 0.0 || towards <= 0.0 {
+        return middle;
+    }
+    let bound = (middle + towards).min(1.0);
+    if away <= 0.0 {
+        return bound;
+    }
+    let (before, middle, after) = (before.ln(), middle.ln(), after.ln());
+    let slope = 0.5 * (after - before);
+    let curvature = before - 2.0 * middle + after;
+    (middle + slope * offset + 0.5 * curvature * offset * offset)
+        .exp()
+        .min(bound)
+}
+
+/// Ranks the hypotheses by what the envelope supports.
+///
+/// `low_weight` is the share of the score that the low band's own pulse
+/// family receives, see [`low_band_weight`].
 pub(super) fn rescore_tempo_candidates(
     mut candidates: Vec<TempoCandidate>,
     novelty: &[f32],
     low_candidates: &[TempoCandidate],
+    low_weight: f32,
     frame_rate: f32,
     tightness: f32,
     candidate_count: usize,
 ) -> (Vec<TempoCandidate>, f32) {
+    merge_hypotheses_of_one_tempo(&mut candidates);
     for candidate in &mut candidates {
         let path = track_beat_frames(novelty, frame_rate, candidate.bpm, tightness);
         candidate.beat_support = beat_path_support(&path, novelty, frame_rate, candidate.bpm);
     }
     combine_tempo_candidate_scores(&mut candidates);
-    apply_low_band_periodicity(&mut candidates, low_candidates);
+    apply_low_band_periodicity(&mut candidates, low_candidates, low_weight);
     // The tactus preference is a ranking prior, not new evidence. Keep the
     // pre-prior scores for confidence and the short-excerpt abstention rule.
     let evidence = candidates.clone();
-    apply_tactus_octave_prior(&mut candidates);
+    apply_tactus_prior(&mut candidates);
     candidates.sort_by(|left, right| right.score.total_cmp(&left.score));
     let evidence_margin = candidates.first().map_or(0.0, |chosen| {
         let chosen_score = evidence
@@ -128,8 +207,7 @@ const PERIOD_HARMONICS: usize = 4;
 const PERIOD_SEARCH_DENSITY: usize = 4;
 
 /// Moves each ranked candidate off its whole-frame autocorrelation lag onto
-/// the period the whole envelope supports, at most one frame away and inside
-/// the configured tempo range.
+/// the period the whole envelope supports, see [`refined_period`].
 ///
 /// A lag is a whole number of analysis frames, which near 126 BPM is a step of
 /// about 1 BPM for a 512-sample hop. The length of the track resolves far
@@ -143,13 +221,33 @@ pub(super) fn refine_candidate_periods(
 ) {
     let frames_per_minute = 60.0 * f64::from(frame_rate);
     for candidate in candidates {
-        let lag = (frames_per_minute / f64::from(candidate.bpm)).round();
-        let shortest = (frames_per_minute / f64::from(max_bpm)).max(lag - 1.0);
-        let longest = (frames_per_minute / f64::from(min_bpm)).min(lag + 1.0);
-        if let Some(period) = refine_period(novelty, lag as usize, shortest, longest) {
+        if let Some((_, period)) =
+            refined_period(novelty, frame_rate, candidate.bpm, min_bpm, max_bpm)
+        {
             candidate.bpm = ((frames_per_minute / period) as f32).clamp(min_bpm, max_bpm);
         }
     }
+}
+
+/// Whole-frame lag of a hypothesis at `bpm` and the period in frames that the
+/// whole envelope supports for it: at most one frame from the lag and inside
+/// the configured tempo range.
+fn refined_period(
+    novelty: &[f32],
+    frame_rate: f32,
+    bpm: f32,
+    min_bpm: f32,
+    max_bpm: f32,
+) -> Option<(usize, f64)> {
+    let frames_per_minute = 60.0 * f64::from(frame_rate);
+    let lag = (frames_per_minute / f64::from(bpm)).round();
+    if !lag.is_finite() || lag < 1.0 {
+        return None;
+    }
+    let shortest = (frames_per_minute / f64::from(max_bpm)).max(lag - 1.0);
+    let longest = (frames_per_minute / f64::from(min_bpm)).min(lag + 1.0);
+    let period = refine_period(novelty, lag as usize, shortest, longest)?;
+    Some((lag as usize, period))
 }
 
 /// Period in frames, between `shortest` and `longest`, that maximizes the
@@ -257,11 +355,11 @@ pub(super) fn low_band_weight(candidates: &[TempoCandidate]) -> f32 {
 fn apply_low_band_periodicity(
     candidates: &mut [TempoCandidate],
     low_candidates: &[TempoCandidate],
+    low_weight: f32,
 ) {
     // The mixed envelope can favor a syncopated subdivision over the kick's
     // quarter-note family. Bound low-band influence by measured periodicity:
     // weak or absent periodicity leaves the mixed/path evidence dominant.
-    let low_weight = low_band_weight(low_candidates);
     for candidate in candidates {
         let low_support = low_candidates
             .iter()
@@ -272,23 +370,17 @@ fn apply_low_band_periodicity(
     }
 }
 
-fn apply_tactus_octave_prior(candidates: &mut [TempoCandidate]) {
-    // A perceived beat near 120 BPM is a weak tie-breaker, not a hard tempo
-    // range. Only competing half/double-time hypotheses receive the prior;
-    // strong direct evidence can still select a slower or faster pulse.
+/// Lowers every hypothesis by its squared distance in octaves from a beat of
+/// 120 BPM. The preference is a weak tie-breaker, not a tempo range: clear
+/// evidence still selects a slower or faster pulse. The rule is the same for
+/// every hypothesis, whichever of its halves, doubles or thirds are among the
+/// candidates.
+fn apply_tactus_prior(candidates: &mut [TempoCandidate]) {
     const TACTUS_BPM: f32 = 120.0;
-    const OCTAVE_PRIOR_WEIGHT: f32 = 0.04;
-    let hypotheses = candidates.to_vec();
+    const PRIOR_WEIGHT: f32 = 0.04;
     for candidate in candidates {
-        let has_octave_alternative = hypotheses.iter().any(|other| {
-            let ratio = candidate.bpm / other.bpm;
-            ratio.is_finite() && ratio > 0.0 && (ratio.log2().abs() - 1.0).abs() <= 0.06
-        });
-        if has_octave_alternative {
-            let distance = (candidate.bpm / TACTUS_BPM).log2();
-            candidate.score =
-                (candidate.score - OCTAVE_PRIOR_WEIGHT * distance * distance).max(0.0);
-        }
+        let distance = (candidate.bpm / TACTUS_BPM).log2();
+        candidate.score = (candidate.score - PRIOR_WEIGHT * distance * distance).max(0.0);
     }
 }
 
@@ -305,13 +397,42 @@ fn combine_tempo_candidate_scores(candidates: &mut [TempoCandidate]) {
     }
 }
 
+/// How far, in octaves, two tempos may be from a whole number of octaves
+/// apart and still count as one pulse family.
+const FAMILY_TOLERANCE_OCTAVES: f32 = 0.06;
+
 fn same_octave_tempo_family(left_bpm: f32, right_bpm: f32) -> bool {
     if !left_bpm.is_finite() || !right_bpm.is_finite() || left_bpm <= 0.0 || right_bpm <= 0.0 {
         return false;
     }
     let ratio = left_bpm.max(right_bpm) / left_bpm.min(right_bpm);
     let octaves = ratio.log2();
-    (octaves - octaves.round()).abs() <= 0.06
+    (octaves - octaves.round()).abs() <= FAMILY_TOLERANCE_OCTAVES
+}
+
+/// Keeps one hypothesis per tempo: of those closer together than the octave
+/// family's tolerance, the one with the strongest autocorrelation.
+///
+/// Inside that tolerance two hypotheses share all their periodicity evidence.
+/// A side lobe two frames beside a peak would otherwise compete with the peak
+/// on beat-path support and the tactus prior alone, and win wherever the
+/// prior slopes its way.
+fn merge_hypotheses_of_one_tempo(candidates: &mut Vec<TempoCandidate>) {
+    candidates.sort_by(|left, right| {
+        right
+            .autocorrelation_score
+            .total_cmp(&left.autocorrelation_score)
+    });
+    let mut kept = Vec::<TempoCandidate>::with_capacity(candidates.len());
+    for candidate in candidates.drain(..) {
+        let same_tempo = |stronger: &TempoCandidate| {
+            (candidate.bpm / stronger.bpm).log2().abs() <= FAMILY_TOLERANCE_OCTAVES
+        };
+        if !kept.iter().any(same_tempo) {
+            kept.push(candidate);
+        }
+    }
+    *candidates = kept;
 }
 
 fn fold_tempo_to_anchor_octave(bpm: f32, anchor_bpm: f32, min_bpm: f32, max_bpm: f32) -> f32 {
@@ -401,7 +522,8 @@ pub(super) fn estimate_local_tempo_path(
             max_bpm,
             8,
         );
-        apply_low_band_periodicity(&mut raw_candidates, &low_candidates);
+        let low_weight = low_band_weight(&low_candidates);
+        apply_low_band_periodicity(&mut raw_candidates, &low_candidates, low_weight);
         let mut candidates =
             fold_local_tempo_candidates(raw_candidates, anchor_bpm, min_bpm, max_bpm);
         if !candidates.iter().any(|candidate| {
@@ -750,7 +872,7 @@ mod tests {
     fn beat_path_rescoring_keeps_real_path_support_visible() {
         let novelty = pulse_envelope(50, 24);
         let raw = estimate_tempo_candidates(&novelty, 100.0, 55.0, 220.0, 12);
-        let (candidates, _) = rescore_tempo_candidates(raw, &novelty, &[], 100.0, 1.25, 5);
+        let (candidates, _) = rescore_tempo_candidates(raw, &novelty, &[], 0.0, 100.0, 1.25, 5);
         assert!(!candidates.is_empty());
         assert!(candidates
             .iter()
@@ -790,33 +912,138 @@ mod tests {
         assert!(candidates[0].score > candidates[1].score);
     }
 
-    #[test]
-    fn a_small_tactus_prior_breaks_octave_ties_but_preserves_clear_evidence() {
-        fn candidate(bpm: f32, score: f32) -> TempoCandidate {
-            TempoCandidate {
-                bpm,
-                score,
-                autocorrelation_score: score,
-                beat_support: score,
-            }
+    /// A hypothesis whose three scores are all `score`.
+    fn hypothesis(bpm: f32, score: f32) -> TempoCandidate {
+        TempoCandidate {
+            bpm,
+            score,
+            autocorrelation_score: score,
+            beat_support: score,
         }
+    }
 
-        let mut half_time_tie = [candidate(64.0, 0.54), candidate(128.0, 0.528)];
-        apply_tactus_octave_prior(&mut half_time_tie);
+    #[test]
+    fn a_small_tactus_prior_breaks_ties_but_preserves_clear_evidence() {
+        let mut half_time_tie = [hypothesis(64.0, 0.54), hypothesis(128.0, 0.528)];
+        apply_tactus_prior(&mut half_time_tie);
         assert!(half_time_tie[1].score > half_time_tie[0].score);
 
-        let mut clear_half_time = [candidate(68.0, 0.65), candidate(136.0, 0.615)];
-        apply_tactus_octave_prior(&mut clear_half_time);
+        let mut clear_half_time = [hypothesis(68.0, 0.65), hypothesis(136.0, 0.615)];
+        apply_tactus_prior(&mut clear_half_time);
         assert!(clear_half_time[0].score > clear_half_time[1].score);
 
-        let mut higher_is_not_always_better = [candidate(90.0, 0.64), candidate(180.0, 0.638)];
-        apply_tactus_octave_prior(&mut higher_is_not_always_better);
+        let mut higher_is_not_always_better = [hypothesis(90.0, 0.64), hypothesis(180.0, 0.638)];
+        apply_tactus_prior(&mut higher_is_not_always_better);
         assert!(higher_is_not_always_better[0].score > higher_is_not_always_better[1].score);
 
-        let mut unrelated = [candidate(95.0, 0.55), candidate(125.0, 0.54)];
-        let original = unrelated;
-        apply_tactus_octave_prior(&mut unrelated);
-        assert_eq!(unrelated, original);
+        let mut unrelated = [hypothesis(95.0, 0.55), hypothesis(125.0, 0.54)];
+        apply_tactus_prior(&mut unrelated);
+        assert!(unrelated[0].score > unrelated[1].score);
+    }
+
+    #[test]
+    fn the_tactus_prior_lowers_a_hypothesis_whatever_its_relatives() {
+        // The evidence of a steady 174 BPM kick track at 48 kHz (#309). Its
+        // third has no half or double among the hypotheses, the beat has one.
+        let mut third_of_the_tempo = [
+            hypothesis(58.0, 0.900),
+            hypothesis(174.0, 0.9005),
+            hypothesis(87.0, 0.8696),
+        ];
+        apply_tactus_prior(&mut third_of_the_tempo);
+        assert!(third_of_the_tempo[1].score > third_of_the_tempo[0].score + 0.03);
+
+        let mut alone = [hypothesis(60.0, 0.5)];
+        apply_tactus_prior(&mut alone);
+        assert!((alone[0].score - 0.46).abs() < 1e-6, "{alone:?}");
+    }
+
+    #[test]
+    fn a_side_lobe_beside_a_peak_is_not_a_hypothesis_of_its_own() {
+        // 68 BPM at 86.13 frames per second is lag 76; its peak has a side
+        // lobe at lag 74, which is 69.8 BPM.
+        let mut candidates = vec![
+            hypothesis(69.84, 0.264),
+            hypothesis(68.0, 0.958),
+            hypothesis(136.0, 0.41),
+            hypothesis(90.7, 0.30),
+        ];
+        merge_hypotheses_of_one_tempo(&mut candidates);
+        let tempos = candidates
+            .iter()
+            .map(|candidate| candidate.bpm)
+            .collect::<Vec<_>>();
+        assert_eq!(tempos, [68.0, 136.0, 90.7]);
+    }
+
+    /// One pulse per beat, a frame or two wide and centred where the beat
+    /// falls between frames, as the envelope of a sharp attack is.
+    fn smooth_pulse_envelope(period: f64, frame_count: usize) -> Vec<f32> {
+        let mut values = vec![0.0_f32; frame_count];
+        for beat in 0.. {
+            let centre = 3.0 + beat as f64 * period;
+            if centre + 3.0 >= frame_count as f64 {
+                break;
+            }
+            let first = centre.round() as usize - 3;
+            for (index, value) in values[first..first + 7].iter_mut().enumerate() {
+                let distance = (first + index) as f64 - centre;
+                *value += (-distance * distance / (2.0 * 0.6 * 0.6)).exp() as f32;
+            }
+        }
+        values
+    }
+
+    #[test]
+    fn a_beat_between_two_frames_is_as_strong_as_its_multiple_on_a_frame() {
+        // 174 BPM at 93.75 frames per second: one beat is 32.33 frames,
+        // three beats are 96.98.
+        let novelty = smooth_pulse_envelope(32.327_586, 3_750);
+        let mut candidates = estimate_tempo_candidates(&novelty, 93.75, 55.0, 220.0, 12);
+        let strengths = |candidates: &[TempoCandidate]| {
+            [5_625.0 / 32.0, 5_625.0 / 97.0].map(|bpm: f32| {
+                candidates
+                    .iter()
+                    .find(|candidate| (candidate.bpm - bpm).abs() < 0.01)
+                    .expect("a candidate at this lag")
+                    .autocorrelation_score
+            })
+        };
+
+        let [beat, third] = strengths(&candidates);
+        assert!(third > beat + 0.03, "whole lags: {beat} and {third}");
+
+        measure_strength_at_refined_periods(&mut candidates, &novelty, 93.75, 55.0, 220.0);
+        let [beat, third] = strengths(&candidates);
+        assert!(beat > third, "refined periods: {beat} and {third}");
+        for candidate in &candidates {
+            assert_eq!(candidate.score, candidate.autocorrelation_score);
+        }
+    }
+
+    #[test]
+    fn the_autocorrelation_between_lags_passes_through_the_lags() {
+        let (before, middle, after) = (0.31, 0.88, 0.66);
+        let between = |offset| autocorrelation_between_lags(before, middle, after, offset);
+        assert!((between(-1.0) - before).abs() < 1e-5);
+        assert!((between(0.0) - middle).abs() < 1e-5);
+        assert!((between(1.0) - after).abs() < 1e-5);
+        // The summit lies towards the higher neighbour.
+        assert!(between(0.3) > middle);
+        assert!(between(-0.3) < middle);
+    }
+
+    #[test]
+    fn the_two_lags_around_a_period_bound_its_autocorrelation() {
+        let near = |value: f32, expected: f32| (value - expected).abs() < 1e-6;
+        // Pulses one frame wide, half a frame off the lag: each of the two
+        // lags holds half of them and the third none.
+        assert!(near(autocorrelation_between_lags(0.0, 0.5, 0.5, 0.5), 1.0));
+        // A vanishing far side does not inflate the near one.
+        assert!(near(autocorrelation_between_lags(1e-6, 0.3, 0.2, 0.3), 0.5));
+        assert!(near(autocorrelation_between_lags(0.0, 0.3, 0.2, 0.3), 0.5));
+        // Nothing lies towards an empty lag.
+        assert!(near(autocorrelation_between_lags(0.0, 0.3, 0.2, -0.3), 0.3));
     }
 
     #[test]

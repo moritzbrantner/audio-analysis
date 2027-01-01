@@ -6,6 +6,7 @@ mod session;
 #[cfg(test)]
 mod tests;
 mod timestamps;
+mod timing;
 mod token_decode;
 
 use crate::native_device::{select_native_device, ResolvedNativeDevice};
@@ -28,6 +29,7 @@ use resolution::*;
 pub(crate) use resolution::{resolve_whisper_resources, ResourceInspection, WhisperBundlePaths};
 use session::*;
 use timestamps::*;
+use timing::*;
 use token_decode::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

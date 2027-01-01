@@ -154,9 +154,7 @@ fn german_no_align_fp32_matches_pinned_transformers_greedy_trace() {
     .expect("zero-context windows");
     assert_eq!(windows.len(), 1);
 
-    let mel = session
-        .mel_tensor_batch(&windows, WhisperFeatureExtractorMode::Transformers)
-        .expect("Candle mel");
+    let mel = session.mel_tensor_batch(&windows).expect("Candle mel");
     assert_eq!(mel.dims3().expect("mel shape"), (1, 80, 3000));
     let mel_values = mel
         .flatten_all()
@@ -213,7 +211,7 @@ fn german_no_align_fp32_matches_pinned_transformers_greedy_trace() {
         .expect("German no-timestamps prompt");
     assert_eq!(initial.token_ids, vec![50258, 50261, 50359, 50363]);
     let features = session
-        .encode_window_batch(&windows, WhisperFeatureExtractorMode::Transformers)
+        .encode_window_batch(&windows)
         .expect("encoder features");
     let mut no_speech_probability = None;
     let mut stats = WhisperGenerationStats::default();
@@ -416,7 +414,7 @@ fn german_long_window_stops_at_whisperx_greedy_generation_limit() {
     .expect("zero-context long window");
     assert_eq!(windows.len(), 1);
     let features = session
-        .encode_window_batch(&windows, WhisperFeatureExtractorMode::Transformers)
+        .encode_window_batch(&windows)
         .expect("encoder features");
     let initial = session
         .initial_tokens(WhisperDecodeMode::WithoutTimestamps, &[])
@@ -733,6 +731,8 @@ fn test_generation() -> GenerationConfig {
         no_timestamps_token_id: Some(7),
         suppress_tokens: Vec::new(),
         begin_suppress_tokens: Vec::new(),
+        is_multilingual: None,
+        max_initial_timestamp_index: None,
     }
 }
 
@@ -2250,20 +2250,469 @@ fn a_model_that_never_closes_the_window_is_resumed_a_bounded_number_of_times() {
 
 #[test]
 fn timestamp_logit_rules_select_timestamp_when_timestamp_mass_wins() {
-    let spec = WhisperTimestampSpec {
-        begin_token_id: 10,
-        end_token_id: 13,
-        seconds_per_token: 0.02,
-    };
-    let mut logits = vec![0.0; 13];
+    let spec = rule_timestamp_spec();
+    // After a segment's start and one text token: the best text token beats either timestamp
+    // alone, but not both together.
+    let mut logits = vec![0.0; 20];
     logits[3] = 2.0;
-    logits[10] = 1.8;
-    logits[11] = 1.8;
-    apply_timestamp_logit_rules(&mut logits, &[], &spec, 2).unwrap();
+    logits[13] = 1.8;
+    logits[14] = 1.8;
+    apply_timestamp_logit_rules(&mut logits, &[12, 3], &spec, RULE_EOS, 50);
 
-    assert!(logits[3].is_infinite() && logits[3].is_sign_negative());
+    assert!(logits[..10].iter().all(|logit| *logit == f32::NEG_INFINITY));
     let selected = argmax_finite(&logits).unwrap();
-    assert!((10..13).contains(&selected));
+    assert!((13..15).contains(&selected));
+}
+
+/// Vocabulary of the logit rule tests: text tokens 0..8, end of text 8, timestamps 10..20.
+const RULE_EOS: u32 = 8;
+
+fn rule_timestamp_spec() -> WhisperTimestampSpec {
+    WhisperTimestampSpec {
+        begin_token_id: 10,
+        end_token_id: 20,
+        seconds_per_token: 0.02,
+    }
+}
+
+/// The tokens the timestamp rules leave selectable after `generated`, when the model itself
+/// prefers a text token and the end of text far above any timestamp.
+fn selectable_after(generated: &[u32], max_initial_timestamp_index: u32) -> Vec<usize> {
+    let mut logits = vec![0.0; 20];
+    logits[3] = 50.0;
+    logits[RULE_EOS as usize] = 50.0;
+    apply_timestamp_logit_rules(
+        &mut logits,
+        generated,
+        &rule_timestamp_spec(),
+        RULE_EOS,
+        max_initial_timestamp_index,
+    );
+    (0..logits.len())
+        .filter(|token| logits[*token].is_finite())
+        .collect()
+}
+
+// #315: the first token was a timestamp only when the timestamps together beat the best text
+// token, so a model that preferred text there never produced a timestamp.
+#[test]
+fn timestamp_logit_rules_force_a_timestamp_at_the_first_position() {
+    assert_eq!(selectable_after(&[], 50), (10..20).collect::<Vec<_>>());
+    // No later than `max_initial_timestamp_index` tokens after `<|0.00|>`.
+    assert_eq!(selectable_after(&[], 4), vec![10, 11, 12, 13, 14]);
+}
+
+#[test]
+fn timestamp_logit_rules_keep_timestamps_increasing_and_segments_nonempty() {
+    // After a start timestamp: text only.
+    assert_eq!(selectable_after(&[12], 50), (0..10).collect::<Vec<_>>());
+    // After text: the segment ends later than it started.
+    let after_text = selectable_after(&[12, 3], 50);
+    assert_eq!(
+        after_text,
+        (0..10).chain(13..20).collect::<Vec<_>>(),
+        "a segment may not end at its own start"
+    );
+    // After an end timestamp: end of text, or a start no earlier than that end.
+    assert_eq!(
+        selectable_after(&[12, 3, 14], 50),
+        (8..10).chain(14..20).collect::<Vec<_>>()
+    );
+    // After an end and a start timestamp: text only.
+    assert_eq!(
+        selectable_after(&[12, 3, 14, 14], 50),
+        (0..10).collect::<Vec<_>>()
+    );
+}
+
+// #315: tiny.en was prompted with `<|startoftranscript|><|transcribe|>`. OpenAI Whisper and
+// Transformers prompt an English-only model with the start token alone, and with the task token
+// after it the model emits no timestamp tokens.
+#[test]
+fn english_only_prompt_has_no_language_and_no_task() {
+    // As in tiny.en's generation_config.json.
+    let generation = GenerationConfig {
+        is_multilingual: Some(false),
+        lang_to_id: Default::default(),
+        task_to_id: Default::default(),
+        forced_decoder_ids: Some(vec![(1, Some(7))]),
+        ..test_generation()
+    };
+    let prompt = |mode| {
+        CandleWhisperSession::initial_prompt_tokens_for_mode(
+            &generation,
+            &test_tokenizer(),
+            Some("en"),
+            TranscriptionTask::Transcribe,
+            mode,
+        )
+        .unwrap()
+    };
+
+    assert_eq!(prompt(WhisperDecodeMode::TimestampTokens), vec![1]);
+    assert_eq!(prompt(WhisperDecodeMode::WithoutTimestamps), vec![1, 7]);
+
+    for (language, task) in [
+        (Some("de"), TranscriptionTask::Transcribe),
+        (None, TranscriptionTask::Translate),
+    ] {
+        let error = CandleWhisperSession::initial_prompt_tokens_for_mode(
+            &generation,
+            &test_tokenizer(),
+            language,
+            task,
+            WhisperDecodeMode::WithoutTimestamps,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("English-only"), "{error}");
+    }
+}
+
+#[test]
+fn a_generation_config_without_the_multilingual_flag_is_classified_by_vocabulary_size() {
+    let classified = |stated, vocabulary_size| {
+        let mut generation = GenerationConfig {
+            is_multilingual: stated,
+            ..test_generation()
+        };
+        generation.resolve_multilingual(vocabulary_size);
+        generation.is_multilingual()
+    };
+
+    assert!(!classified(None, 51_864));
+    assert!(classified(None, 51_865));
+    assert!(classified(None, 51_866));
+    assert!(classified(Some(true), 51_864));
+    assert!(!classified(Some(false), 51_865));
+}
+
+#[test]
+fn decoded_text_leaves_out_timestamp_tokens() {
+    // The word-level test tokenizer, like tiny.en's tokenizer.json, does not mark them special.
+    let text = decode_text_tokens(&timestamp_test_tokenizer(), &[100, 10, 150, 150, 11]).unwrap();
+    assert_eq!(text, "hello world");
+}
+
+// Reference values: `WhisperFeatureExtractor(feature_size=80).mel_filters` of Transformers 4.57.6.
+#[test]
+fn mel_filters_are_the_area_normalized_slaney_filters() {
+    let n_freqs = whisper::N_FFT / 2 + 1;
+    let filters = mel_filter_bank(80, whisper::N_FFT, whisper::SAMPLE_RATE);
+    let at = |mel: usize, frequency_bin: usize| filters[mel * n_freqs + frequency_bin];
+
+    assert_eq!(filters.len(), 80 * n_freqs);
+    assert!((at(0, 1) - 0.024_862_594).abs() < 1e-6);
+    assert!((at(79, 190) - 0.002_232_055).abs() < 1e-6);
+    assert_eq!(at(10, 8), 0.0);
+    let max = filters.iter().copied().fold(0.0_f32, f32::max);
+    assert!((max - 0.025_880_685).abs() < 1e-6, "{max}");
+}
+
+/// A model stand-in that records what the timing modes ask of it. An encoder output is the
+/// number of the encoder pass that made it.
+struct RecordingDecoder {
+    tokenizer: Tokenizer,
+    /// Tokens of the timestamp decodes, by encoder pass and row.
+    timestamp_tokens: Vec<Vec<Vec<u32>>>,
+    thresholds_failed: bool,
+    /// Window count of every encoder pass.
+    encoder_passes: Vec<usize>,
+    decodes: Vec<RecordedDecode>,
+}
+
+#[derive(Debug, PartialEq)]
+struct RecordedDecode {
+    encoder_pass: usize,
+    rows: Vec<usize>,
+    mode: WhisperDecodeMode,
+    attempts: WhisperAttempts,
+    preceding_tokens: Vec<u32>,
+}
+
+impl RecordingDecoder {
+    fn new(timestamp_tokens: Vec<Vec<Vec<u32>>>) -> Self {
+        Self {
+            tokenizer: timestamp_test_tokenizer(),
+            timestamp_tokens,
+            thresholds_failed: false,
+            encoder_passes: Vec::new(),
+            decodes: Vec::new(),
+        }
+    }
+}
+
+impl WhisperWindowDecoder for RecordingDecoder {
+    type Encoded = usize;
+
+    fn encode(&mut self, windows: &[ChunkWindow]) -> Result<usize> {
+        self.encoder_passes.push(windows.len());
+        Ok(self.encoder_passes.len() - 1)
+    }
+
+    fn decode(
+        &mut self,
+        encoded: &usize,
+        rows: &[usize],
+        mode: WhisperDecodeMode,
+        attempts: WhisperAttempts,
+        preceding_tokens: &[u32],
+    ) -> Result<Vec<WhisperDecodeOutput>> {
+        self.decodes.push(RecordedDecode {
+            encoder_pass: *encoded,
+            rows: rows.to_vec(),
+            mode,
+            attempts,
+            preceding_tokens: preceding_tokens.to_vec(),
+        });
+        Ok(rows
+            .iter()
+            .map(|row| match mode {
+                WhisperDecodeMode::TimestampTokens => {
+                    let mut output = timestamp_decode_output(
+                        &self.tokenizer,
+                        &self.timestamp_tokens[*encoded][*row],
+                    );
+                    output.diagnostics.thresholds_failed = self.thresholds_failed;
+                    output
+                }
+                WhisperDecodeMode::WithoutTimestamps => WhisperDecodeOutput {
+                    window: WhisperDecodedWindow {
+                        text: "again".to_string(),
+                        segments: Vec::new(),
+                    },
+                    unread_tail: None,
+                    diagnostics: WhisperDecodeDiagnostics {
+                        decoded_token_ids: vec![12],
+                        generated_token_count: 1,
+                        ..WhisperDecodeDiagnostics::default()
+                    },
+                },
+            })
+            .collect())
+    }
+}
+
+fn silent_windows(seconds: &[usize]) -> Vec<ChunkWindow> {
+    seconds
+        .iter()
+        .map(|seconds| ChunkWindow::standalone(&vec![0.0; 16_000 * seconds]))
+        .collect()
+}
+
+fn recorded(
+    encoder_pass: usize,
+    rows: &[usize],
+    mode: WhisperDecodeMode,
+    attempts: WhisperAttempts,
+) -> RecordedDecode {
+    RecordedDecode {
+        encoder_pass,
+        rows: rows.to_vec(),
+        mode,
+        attempts,
+        preceding_tokens: Vec::new(),
+    }
+}
+
+// #315: a rejected timestamp result encoded its window a second time, and the rejected decode
+// had walked the whole temperature schedule before.
+#[test]
+fn a_rejected_timestamp_result_is_decoded_as_plain_text_from_the_same_encoder_pass() {
+    // Two windows of 2 s. The second one's only segment ends at 1 s: not stable.
+    let mut decoder = RecordingDecoder::new(vec![vec![vec![100, 10, 200], vec![100, 10, 150]]]);
+
+    let timed = decode_timed_windows(
+        &mut decoder,
+        &silent_windows(&[2, 2]),
+        CandleWhisperTimingMode::Auto,
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(decoder.encoder_passes, vec![2], "one pass for both windows");
+    assert_eq!(
+        decoder.decodes,
+        vec![
+            recorded(
+                0,
+                &[0, 1],
+                WhisperDecodeMode::TimestampTokens,
+                WhisperAttempts::First
+            ),
+            recorded(
+                0,
+                &[1],
+                WhisperDecodeMode::WithoutTimestamps,
+                WhisperAttempts::Schedule
+            ),
+        ]
+    );
+    assert_eq!(timed[0].timing, WhisperWindowTiming::WhisperTimestampTokens);
+    assert_eq!(timed[0].fallback_reason, None);
+    assert_eq!(timed[0].decoded.text, "hello");
+    assert_eq!(timed[1].timing, WhisperWindowTiming::ChunkWindow);
+    assert_eq!(timed[1].fallback_reason, Some("unstableTimestampSegments"));
+    assert_eq!(timed[1].decoded.text, "again");
+    // The plain decode conditions the next window; the counts include the rejected decode.
+    assert_eq!(timed[1].conditioning_token_ids, vec![12]);
+    assert_eq!(timed[1].diagnostics.generated_token_count, 3 + 1);
+}
+
+#[test]
+fn a_timestamp_result_below_the_decode_thresholds_is_decoded_as_plain_text() {
+    let mut decoder = RecordingDecoder::new(vec![vec![vec![100, 10, 200]]]);
+    decoder.thresholds_failed = true;
+
+    let timed = decode_timed_windows(
+        &mut decoder,
+        &silent_windows(&[2]),
+        CandleWhisperTimingMode::Auto,
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(decoder.encoder_passes, vec![1]);
+    assert_eq!(
+        decoder.decodes[1],
+        recorded(
+            0,
+            &[0],
+            WhisperDecodeMode::WithoutTimestamps,
+            WhisperAttempts::Schedule
+        )
+    );
+    assert_eq!(
+        timed[0].fallback_reason,
+        Some("timestampDecodeBelowThresholds")
+    );
+}
+
+#[test]
+fn an_unread_tail_is_the_only_other_audio_the_encoder_sees() {
+    // A window of 3 s whose decode stops at the start of an utterance at 1 s.
+    let mut decoder = RecordingDecoder::new(vec![
+        vec![vec![100, 10, 150, 150]],
+        vec![vec![100, 11, 200]],
+    ]);
+
+    let timed = decode_timed_windows(
+        &mut decoder,
+        &silent_windows(&[3]),
+        CandleWhisperTimingMode::Auto,
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(
+        decoder.encoder_passes,
+        vec![1, 1],
+        "the window, then its tail"
+    );
+    assert_eq!(
+        decoder.decodes,
+        vec![
+            recorded(
+                0,
+                &[0],
+                WhisperDecodeMode::TimestampTokens,
+                WhisperAttempts::First
+            ),
+            RecordedDecode {
+                preceding_tokens: vec![100, 10, 150],
+                ..recorded(
+                    1,
+                    &[0],
+                    WhisperDecodeMode::TimestampTokens,
+                    WhisperAttempts::First
+                )
+            },
+        ]
+    );
+    assert_eq!(timed[0].timing, WhisperWindowTiming::WhisperTimestampTokens);
+    assert_eq!(timed[0].decoded.text, "hello world");
+}
+
+#[test]
+fn plain_and_required_timing_decode_each_window_once() {
+    let mut decoder = RecordingDecoder::new(vec![Vec::new(), vec![vec![100, 10, 200]]]);
+    let windows = silent_windows(&[2]);
+
+    let plain = decode_timed_windows(
+        &mut decoder,
+        &windows,
+        CandleWhisperTimingMode::NoTimestamps,
+        false,
+    )
+    .unwrap();
+    let required = decode_timed_windows(
+        &mut decoder,
+        &windows,
+        CandleWhisperTimingMode::TimestampTokensRequired,
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(decoder.encoder_passes, vec![1, 1], "one pass per request");
+    assert_eq!(
+        decoder.decodes,
+        vec![
+            recorded(
+                0,
+                &[0],
+                WhisperDecodeMode::WithoutTimestamps,
+                WhisperAttempts::Schedule
+            ),
+            recorded(
+                1,
+                &[0],
+                WhisperDecodeMode::TimestampTokens,
+                WhisperAttempts::Schedule
+            ),
+        ]
+    );
+    assert_eq!(plain[0].timing, WhisperWindowTiming::ChunkWindow);
+    assert_eq!(
+        required[0].timing,
+        WhisperWindowTiming::WhisperTimestampTokens
+    );
+}
+
+#[test]
+fn required_timing_fails_instead_of_decoding_plain_text() {
+    let mut decoder = RecordingDecoder::new(vec![vec![vec![100, 10, 150]]]);
+
+    let error = decode_timed_windows(
+        &mut decoder,
+        &silent_windows(&[2]),
+        CandleWhisperTimingMode::TimestampTokensRequired,
+        true,
+    )
+    .unwrap_err();
+
+    assert!(error
+        .to_string()
+        .contains("no stable bounded text segments"));
+    assert_eq!(decoder.decodes.len(), 1);
+}
+
+// On the 0.8 s left of a 30 s clip tiny.en ended the tail's text 2.72 s after its start, and
+// the whole window lost its timestamps for it.
+#[test]
+fn a_tail_segment_that_ends_after_the_audio_ends_with_the_audio() {
+    let tokenizer = timestamp_test_tokenizer();
+    let samples = vec![0.0; 16_000 * 3];
+    let first = timestamp_decode_output(&tokenizer, &[100, 10, 150, 150]);
+
+    let decoded = decode_unread_tails(&samples, first, |_, _| {
+        Ok(timestamp_decode_output(&tokenizer, &[100, 11, 250]))
+    })
+    .unwrap();
+
+    assert_eq!(
+        segment_times(&decoded),
+        vec![("hello", 0.0, 1.0), ("world", 1.0, 3.0)]
+    );
+    assert!(has_stable_timestamp_segments(&decoded.window, &samples));
 }
 
 #[test]
@@ -2829,4 +3278,97 @@ fn decoder_progress_reaches_the_callers_thread_and_can_stop_the_run() {
         assert!(result.unwrap_err().to_string().contains("cancelled"));
         assert_eq!(seen, [0.25, 0.5, 0.75]);
     }
+}
+
+/// Issue #315: in `Auto` the timestamp decode of a real model yields timestamp tokens, and the
+/// window is encoded once. The only other audio the encoder sees is an unread tail.
+#[test]
+#[ignore = "requires a Whisper tiny.en snapshot in CANDLE_WHISPER_TINY_EN_BUNDLE and a 16 kHz mono speech WAV in CANDLE_WHISPER_SPEECH_WAV"]
+fn auto_timing_reads_whisper_timestamps_from_one_encoder_pass() {
+    let bundle = std::env::var_os("CANDLE_WHISPER_TINY_EN_BUNDLE")
+        .map(PathBuf::from)
+        .expect("CANDLE_WHISPER_TINY_EN_BUNDLE must point at an openai/whisper-tiny.en snapshot");
+    let audio_path = std::env::var_os("CANDLE_WHISPER_SPEECH_WAV")
+        .map(PathBuf::from)
+        .expect("CANDLE_WHISPER_SPEECH_WAV must point at a 16 kHz mono WAV of English speech");
+    let mut reader = hound::WavReader::open(&audio_path).expect("speech WAV");
+    let spec = reader.spec();
+    assert_eq!(spec.sample_rate, whisper::SAMPLE_RATE as u32);
+    assert_eq!(spec.channels, 1);
+    let samples = reader
+        .samples::<i16>()
+        .take(whisper::N_SAMPLES)
+        .map(|sample| sample.expect("PCM sample") as f32 / 32_768.0)
+        .collect::<Vec<_>>();
+    let duration = samples.len() as f64 / whisper::SAMPLE_RATE as f64;
+    let request = AsrRequest {
+        audio: crate::LoadedAudio {
+            samples,
+            sample_rate: spec.sample_rate,
+            channels: spec.channels,
+            source: None,
+        },
+        chunks: vec![SpeechSpan::new(0.0, duration, 1.0).expect("one speech chunk")],
+        task: TranscriptionTask::Transcribe,
+        language: None,
+        model_id: "openai/whisper-tiny.en".to_string(),
+        speech_evidence: Default::default(),
+    };
+    let options = CandleWhisperOptions {
+        model_id: request.model_id.clone(),
+        device: crate::NativeDevicePreference::Cpu,
+        compute_type: CandleWhisperComputeType::Fp32,
+        model_bundle: Some(bundle),
+        model_cache_only: true,
+        ..CandleWhisperOptions::default()
+    };
+    let config = CandleWhisperTranscriptionRequestConfig {
+        window: CandleWhisperWindowControls {
+            timing_mode: CandleWhisperTimingMode::Auto,
+            ..CandleWhisperWindowControls::default()
+        },
+        ..CandleWhisperTranscriptionRequestConfig::default()
+    };
+
+    let response =
+        ReusableCandleWhisperSession::transcribe(&mut None, &options, &config, request, |_| Ok(()))
+            .expect("transcribe");
+
+    let diagnostic = |key: &str| {
+        let prefix = format!("{key}=");
+        response
+            .diagnostics
+            .iter()
+            .filter_map(|entry| entry.strip_prefix(&prefix))
+            .collect::<Vec<_>>()
+    };
+    let count = |key: &str| -> usize {
+        let values = diagnostic(key);
+        assert_eq!(values.len(), 1, "{key}: {values:?}");
+        values[0].parse().expect("a count")
+    };
+    assert_eq!(diagnostic("timestampTokensPresent"), ["true"]);
+    assert_eq!(diagnostic("timing"), ["whisperTimestampTokens"]);
+    assert!(diagnostic("timingFallback").is_empty());
+    assert_eq!(count("encodedWindowCount"), 1 + count("resumedWindowTails"));
+
+    let segments = &response.transcript.segments;
+    assert!(!segments.is_empty());
+    let mut previous_end = 0.0;
+    for segment in segments {
+        let start = segment.start_seconds().expect("segment start");
+        let end = segment.end_seconds().expect("segment end");
+        assert!(start >= previous_end, "{start} before {previous_end}");
+        assert!(end > start, "{start}..{end}");
+        assert!(end <= duration + 0.5, "{end} after {duration}");
+        assert!(!segment.text.trim().is_empty());
+        assert!(!segment.text.contains("<|"), "{:?}", segment.text);
+        previous_end = end;
+    }
+    println!(
+        "{} segments, {} encoded windows, {} generated tokens",
+        segments.len(),
+        count("encodedWindowCount"),
+        diagnostic("generatedTokenCount").join("+")
+    );
 }

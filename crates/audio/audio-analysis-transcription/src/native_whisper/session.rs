@@ -26,15 +26,10 @@ pub(super) struct CandleWhisperSession {
     pub(super) tokenizer: Tokenizer,
     pub(super) generation: GenerationConfig,
     mel_filters: Vec<f32>,
-    transformers_mel_filters: Vec<f32>,
     encoder_duration_seconds: f64,
+    /// Windows and resumed tails the encoder has processed for the current request.
+    encoded_window_count: usize,
     pub(super) decoder_duration_seconds: f64,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum WhisperFeatureExtractorMode {
-    Legacy,
-    Transformers,
 }
 
 pub(super) fn whisper_max_generated_tokens(
@@ -53,10 +48,11 @@ impl CandleWhisperSession {
     pub(super) fn load(setup: WhisperRunSetup) -> Result<Self> {
         let device = candle_device(&setup.resolved_device)?;
         let config: whisper::Config = read_json(&setup.bundle.config_json, "config.json")?;
-        let generation: GenerationConfig = read_json(
+        let mut generation: GenerationConfig = read_json(
             &setup.bundle.generation_config_json,
             "generation_config.json",
         )?;
+        generation.resolve_multilingual(config.vocab_size);
         let _preprocessor: serde_json::Value = read_json(
             &setup.bundle.preprocessor_config_json,
             "preprocessor_config.json",
@@ -111,8 +107,6 @@ impl CandleWhisperSession {
         };
         let mel_filters =
             mel_filter_bank(config.num_mel_bins, whisper::N_FFT, whisper::SAMPLE_RATE);
-        let transformers_mel_filters =
-            transformers_mel_filter_bank(config.num_mel_bins, whisper::N_FFT, whisper::SAMPLE_RATE);
         Ok(Self {
             language: setup.language.clone(),
             setup,
@@ -121,8 +115,8 @@ impl CandleWhisperSession {
             tokenizer,
             generation,
             mel_filters,
-            transformers_mel_filters,
             encoder_duration_seconds: 0.0,
+            encoded_window_count: 0,
             decoder_duration_seconds: 0.0,
         })
     }
@@ -174,6 +168,7 @@ impl CandleWhisperSession {
         let mut window_decode_evidence = Vec::new();
         let mut prompt_state = WhisperRequestPromptState::new(decode);
         self.encoder_duration_seconds = 0.0;
+        self.encoded_window_count = 0;
         self.decoder_duration_seconds = 0.0;
         let request_started = std::time::Instant::now();
         let detected_language = match &self.setup.language {
@@ -189,12 +184,6 @@ impl CandleWhisperSession {
         };
         let max_prompt_tokens = (self.model.config().max_target_positions / 2).saturating_sub(1);
         let batch_size = candle_batch_size(options, request.chunks.len());
-        let feature_extractor_mode =
-            if window_controls.timing_mode == CandleWhisperTimingMode::NoTimestamps {
-                WhisperFeatureExtractorMode::Transformers
-            } else {
-                WhisperFeatureExtractorMode::Legacy
-            };
         let speech_seconds = |chunks: &[crate::SpeechSpan]| -> f64 {
             chunks
                 .iter()
@@ -218,12 +207,13 @@ impl CandleWhisperSession {
                         let mut window_decode = decode.clone();
                         window_decode.initial_prompt_tokens =
                             prompt_state.current_prompt_tokens(max_prompt_tokens);
-                        let timed = self.decode_window_with_timing_mode(
-                            &window.samples,
-                            window_controls.timing_mode,
-                            feature_extractor_mode,
-                            &window_decode,
-                        )?;
+                        let timed = self
+                            .decode_windows_with_timing_mode(
+                                std::slice::from_ref(window),
+                                window_controls.timing_mode,
+                                &window_decode,
+                            )?
+                            .remove(0);
                         prompt_state.record_generated_tokens(
                             &timed.conditioning_token_ids,
                             max_prompt_tokens,
@@ -239,7 +229,6 @@ impl CandleWhisperSession {
                     .decode_windows_with_timing_mode(
                         &windows,
                         window_controls.timing_mode,
-                        feature_extractor_mode,
                         decode,
                     )?,
             };
@@ -455,6 +444,7 @@ impl CandleWhisperSession {
             "timestampSegmentsRejected={rejected_timestamp_segments}"
         ));
         diagnostics.push(format!("resumedWindowTails={resumed_window_tails}"));
+        diagnostics.push(format!("encodedWindowCount={}", self.encoded_window_count));
         diagnostics.extend([
             format!("batchExecution={observed_batch_execution}"),
             format!("generation={}", generation_label(observed_batch_execution)),
@@ -541,21 +531,7 @@ impl CandleWhisperSession {
             return Ok(None);
         }
         let samples = &samples[..samples.len().min(whisper::N_SAMPLES)];
-        let seconds = samples.len() as f64 / whisper::SAMPLE_RATE as f64;
-        let window = ChunkWindow {
-            samples: samples.to_vec(),
-            chunk_start_seconds: 0.0,
-            local_start_seconds: 0.0,
-            local_end_seconds: seconds,
-            global_start_seconds: 0.0,
-            global_end_seconds: seconds,
-            speech_start_seconds: 0.0,
-            speech_end_seconds: seconds,
-        };
-        let features = self.encode_window_batch(
-            std::slice::from_ref(&window),
-            WhisperFeatureExtractorMode::Legacy,
-        )?;
+        let features = self.encode_window_batch(&[ChunkWindow::standalone(samples)])?;
         let start = Self::decoder_start_token_id(&self.generation, &self.tokenizer)?;
         let failed = |error: candle_core::Error| {
             model_output_mismatch(format!("Whisper language detection failed: {error}"))
@@ -609,393 +585,59 @@ impl CandleWhisperSession {
         Ok(resolved)
     }
 
-    fn decode_window_with_timing_mode(
-        &mut self,
-        samples: &[f32],
-        mode: CandleWhisperTimingMode,
-        feature_extractor_mode: WhisperFeatureExtractorMode,
-        decode: &CandleWhisperDecodeRequestConfig,
-    ) -> Result<WhisperTimedWindow> {
-        match mode {
-            CandleWhisperTimingMode::NoTimestamps => {
-                let decoded = self.decode_window(
-                    samples,
-                    WhisperDecodeMode::WithoutTimestamps,
-                    feature_extractor_mode,
-                    decode,
-                )?;
-                Ok(WhisperTimedWindow {
-                    conditioning_token_ids: decoded.diagnostics.decoded_token_ids.clone(),
-                    decoded: decoded.window,
-                    timing: WhisperWindowTiming::ChunkWindow,
-                    fallback_reason: None,
-                    diagnostics: decoded.diagnostics,
-                })
-            }
-            CandleWhisperTimingMode::Auto => {
-                if timestamp_spec_for_timing_mode(&self.tokenizer, mode)?.is_some() {
-                    let decoded = self.decode_timestamp_window_to_end(
-                        samples,
-                        feature_extractor_mode,
-                        decode,
-                    )?;
-                    let diagnostics = decoded.diagnostics.clone();
-                    if has_stable_timestamp_segments(&decoded.window, samples) {
-                        return Ok(WhisperTimedWindow {
-                            conditioning_token_ids: diagnostics.decoded_token_ids.clone(),
-                            decoded: decoded.window,
-                            timing: WhisperWindowTiming::WhisperTimestampTokens,
-                            fallback_reason: None,
-                            diagnostics,
-                        });
-                    }
-                    let mut fallback = self.decode_window_with_timing_mode(
-                        samples,
-                        CandleWhisperTimingMode::NoTimestamps,
-                        feature_extractor_mode,
-                        decode,
-                    )?;
-                    fallback.fallback_reason = Some("unstableTimestampSegments");
-                    fallback
-                        .diagnostics
-                        .add_generation_counts_from(&diagnostics);
-                    fallback.diagnostics.timestamp_tokens_requested =
-                        diagnostics.timestamp_tokens_requested;
-                    fallback.diagnostics.timestamp_tokens_present =
-                        diagnostics.timestamp_tokens_present;
-                    fallback.diagnostics.decoded_token_ids = diagnostics.decoded_token_ids;
-                    return Ok(fallback);
-                }
-                let mut fallback = self.decode_window_with_timing_mode(
-                    samples,
-                    CandleWhisperTimingMode::NoTimestamps,
-                    feature_extractor_mode,
-                    decode,
-                )?;
-                fallback.fallback_reason = Some("missingTimestampMetadata");
-                Ok(fallback)
-            }
-            CandleWhisperTimingMode::TimestampTokensRequired => {
-                timestamp_spec_for_timing_mode(&self.tokenizer, mode)?;
-                let decoded =
-                    self.decode_timestamp_window_to_end(samples, feature_extractor_mode, decode)?;
-                let diagnostics = decoded.diagnostics.clone();
-                if !has_stable_timestamp_segments(&decoded.window, samples) {
-                    return Err(model_output_mismatch(
-                        "Whisper timestamp-token decode produced no stable bounded text segments",
-                    ));
-                }
-                Ok(WhisperTimedWindow {
-                    conditioning_token_ids: diagnostics.decoded_token_ids.clone(),
-                    decoded: decoded.window,
-                    timing: WhisperWindowTiming::WhisperTimestampTokens,
-                    fallback_reason: None,
-                    diagnostics,
-                })
-            }
-        }
-    }
-
+    /// Decodes windows in the requested timing mode, with one encoder pass for them.
     fn decode_windows_with_timing_mode(
         &mut self,
         windows: &[ChunkWindow],
         mode: CandleWhisperTimingMode,
-        feature_extractor_mode: WhisperFeatureExtractorMode,
         decode: &CandleWhisperDecodeRequestConfig,
     ) -> Result<Vec<WhisperTimedWindow>> {
-        if windows.is_empty() {
-            return Ok(Vec::new());
-        }
-        match mode {
-            CandleWhisperTimingMode::NoTimestamps => self
-                .decode_window_batch(
-                    windows,
-                    WhisperDecodeMode::WithoutTimestamps,
-                    feature_extractor_mode,
-                    decode,
-                )?
-                .into_iter()
-                .map(|decoded| {
-                    Ok(WhisperTimedWindow {
-                        conditioning_token_ids: decoded.diagnostics.decoded_token_ids.clone(),
-                        decoded: decoded.window,
-                        timing: WhisperWindowTiming::ChunkWindow,
-                        fallback_reason: None,
-                        diagnostics: decoded.diagnostics,
-                    })
-                })
-                .collect(),
-            CandleWhisperTimingMode::Auto => {
-                if timestamp_spec_for_timing_mode(&self.tokenizer, mode)?.is_none() {
-                    let mut fallback = self.decode_windows_with_timing_mode(
-                        windows,
-                        CandleWhisperTimingMode::NoTimestamps,
-                        feature_extractor_mode,
-                        decode,
-                    )?;
-                    for timed in &mut fallback {
-                        timed.fallback_reason = Some("missingTimestampMetadata");
-                    }
-                    return Ok(fallback);
-                }
-                let timestamp_decoded =
-                    self.decode_timestamp_windows_to_end(windows, feature_extractor_mode, decode)?;
-                let mut results: Vec<Option<WhisperTimedWindow>> = vec![None; windows.len()];
-                let mut fallback_indices = Vec::new();
-                for (index, (window, decoded)) in windows.iter().zip(timestamp_decoded).enumerate()
-                {
-                    let diagnostics = decoded.diagnostics.clone();
-                    if has_stable_timestamp_segments(&decoded.window, &window.samples) {
-                        results[index] = Some(WhisperTimedWindow {
-                            conditioning_token_ids: diagnostics.decoded_token_ids.clone(),
-                            decoded: decoded.window,
-                            timing: WhisperWindowTiming::WhisperTimestampTokens,
-                            fallback_reason: None,
-                            diagnostics,
-                        });
-                    } else {
-                        fallback_indices.push((index, diagnostics));
-                    }
-                }
-                if !fallback_indices.is_empty() {
-                    let fallback_windows = fallback_indices
-                        .iter()
-                        .map(|(index, _)| windows[*index].clone())
-                        .collect::<Vec<_>>();
-                    let fallbacks = self.decode_windows_with_timing_mode(
-                        &fallback_windows,
-                        CandleWhisperTimingMode::NoTimestamps,
-                        feature_extractor_mode,
-                        decode,
-                    )?;
-                    for ((index, timestamp_diagnostics), mut fallback) in
-                        fallback_indices.into_iter().zip(fallbacks)
-                    {
-                        fallback.fallback_reason = Some("unstableTimestampSegments");
-                        fallback
-                            .diagnostics
-                            .add_generation_counts_from(&timestamp_diagnostics);
-                        fallback.diagnostics.timestamp_tokens_requested =
-                            timestamp_diagnostics.timestamp_tokens_requested;
-                        fallback.diagnostics.timestamp_tokens_present =
-                            timestamp_diagnostics.timestamp_tokens_present;
-                        fallback.diagnostics.decoded_token_ids =
-                            timestamp_diagnostics.decoded_token_ids;
-                        results[index] = Some(fallback);
-                    }
-                }
-                Ok(results
-                    .into_iter()
-                    .map(|result| result.expect("every batched Whisper window is decoded"))
-                    .collect())
-            }
-            CandleWhisperTimingMode::TimestampTokensRequired => {
-                timestamp_spec_for_timing_mode(&self.tokenizer, mode)?;
-                let decoded =
-                    self.decode_timestamp_windows_to_end(windows, feature_extractor_mode, decode)?;
-                decoded
-                    .into_iter()
-                    .zip(windows)
-                    .map(|(decoded, window)| {
-                        let diagnostics = decoded.diagnostics.clone();
-                        if !has_stable_timestamp_segments(&decoded.window, &window.samples) {
-                            return Err(model_output_mismatch(
-                                "Whisper timestamp-token decode produced no stable bounded text segments",
-                            ));
-                        }
-                        Ok(WhisperTimedWindow {
-                            conditioning_token_ids: diagnostics.decoded_token_ids.clone(),
-                            decoded: decoded.window,
-                            timing: WhisperWindowTiming::WhisperTimestampTokens,
-                            fallback_reason: None,
-                            diagnostics,
-                        })
-                    })
-                    .collect()
-            }
-        }
-    }
-
-    /// Timestamp-token decode of one window, continued over the audio the model left unread
-    /// (see [`decode_unread_tails`]).
-    fn decode_timestamp_window_to_end(
-        &mut self,
-        samples: &[f32],
-        feature_extractor_mode: WhisperFeatureExtractorMode,
-        decode: &CandleWhisperDecodeRequestConfig,
-    ) -> Result<WhisperDecodeOutput> {
-        let first = self.decode_window(
-            samples,
-            WhisperDecodeMode::TimestampTokens,
-            feature_extractor_mode,
-            decode,
-        )?;
-        decode_unread_tails(samples, first, |tail, preceding_tokens| {
-            self.decode_tail(tail, preceding_tokens, feature_extractor_mode, decode)
-        })
-    }
-
-    /// Timestamp-token decode of a window's unread tail, prompted with the request prompt
-    /// followed by the tokens of the window's text before the tail.
-    fn decode_tail(
-        &mut self,
-        tail: &[f32],
-        preceding_tokens: &[u32],
-        feature_extractor_mode: WhisperFeatureExtractorMode,
-        decode: &CandleWhisperDecodeRequestConfig,
-    ) -> Result<WhisperDecodeOutput> {
-        let mut decode = decode.clone();
-        decode
-            .initial_prompt_tokens
-            .extend_from_slice(preceding_tokens);
-        self.decode_window(
-            tail,
-            WhisperDecodeMode::TimestampTokens,
-            feature_extractor_mode,
-            &decode,
-        )
-    }
-
-    /// [`Self::decode_timestamp_window_to_end`] for a batch: the windows are decoded together,
-    /// their unread tails one by one.
-    fn decode_timestamp_windows_to_end(
-        &mut self,
-        windows: &[ChunkWindow],
-        feature_extractor_mode: WhisperFeatureExtractorMode,
-        decode: &CandleWhisperDecodeRequestConfig,
-    ) -> Result<Vec<WhisperDecodeOutput>> {
-        let decoded = self.decode_window_batch(
+        let timestamp_tokens = timestamp_spec_for_timing_mode(&self.tokenizer, mode)?.is_some();
+        decode_timed_windows(
+            &mut SessionWindowDecoder {
+                session: self,
+                decode,
+            },
             windows,
-            WhisperDecodeMode::TimestampTokens,
-            feature_extractor_mode,
-            decode,
-        )?;
-        windows
-            .iter()
-            .zip(decoded)
-            .map(|(window, first)| {
-                decode_unread_tails(&window.samples, first, |tail, preceding_tokens| {
-                    self.decode_tail(tail, preceding_tokens, feature_extractor_mode, decode)
-                })
-            })
-            .collect()
-    }
-
-    fn decode_window(
-        &mut self,
-        samples: &[f32],
-        mode: WhisperDecodeMode,
-        feature_extractor_mode: WhisperFeatureExtractorMode,
-        decode: &CandleWhisperDecodeRequestConfig,
-    ) -> Result<WhisperDecodeOutput> {
-        self.decode_window_batch(
-            &[ChunkWindow {
-                samples: samples.to_vec(),
-                chunk_start_seconds: 0.0,
-                local_start_seconds: 0.0,
-                local_end_seconds: samples.len() as f64 / whisper::SAMPLE_RATE as f64,
-                global_start_seconds: 0.0,
-                global_end_seconds: samples.len() as f64 / whisper::SAMPLE_RATE as f64,
-                speech_start_seconds: 0.0,
-                speech_end_seconds: samples.len() as f64 / whisper::SAMPLE_RATE as f64,
-            }],
             mode,
-            feature_extractor_mode,
-            decode,
+            timestamp_tokens,
         )
-        .map(|mut outputs| outputs.remove(0))
     }
 
-    fn decode_window_batch(
-        &mut self,
-        windows: &[ChunkWindow],
-        mode: WhisperDecodeMode,
-        feature_extractor_mode: WhisperFeatureExtractorMode,
-        decode: &CandleWhisperDecodeRequestConfig,
-    ) -> Result<Vec<WhisperDecodeOutput>> {
-        let audio_features = self.encode_window_batch(windows, feature_extractor_mode)?;
-        let token_outputs =
-            self.decode_tokens_batch(&audio_features, windows.len(), mode, decode)?;
-        token_outputs
-            .into_iter()
-            .map(|decoded| self.tokens_to_decode_output(decoded, mode))
-            .collect()
-    }
-
-    pub(super) fn encode_window_batch(
-        &mut self,
-        windows: &[ChunkWindow],
-        feature_extractor_mode: WhisperFeatureExtractorMode,
-    ) -> Result<Tensor> {
-        if should_microbatch_encoder(&self.setup.resolved_device, windows.len()) {
-            return self.encode_windows_individually(windows, feature_extractor_mode);
-        }
-        let mel = self.mel_tensor_batch(windows, feature_extractor_mode)?;
-        let started = std::time::Instant::now();
-        let encoded = self
-            .model
-            .encode(&mel)
-            .map_err(|error| model_output_mismatch(format!("Whisper encoder failed: {error}")))?;
-        self.encoder_duration_seconds += started.elapsed().as_secs_f64();
-        Ok(encoded)
-    }
-
-    fn encode_windows_individually(
-        &mut self,
-        windows: &[ChunkWindow],
-        feature_extractor_mode: WhisperFeatureExtractorMode,
-    ) -> Result<Tensor> {
-        let mut encoded = Vec::with_capacity(windows.len());
-        for window in windows {
-            let mel =
-                self.mel_tensor_batch(std::slice::from_ref(window), feature_extractor_mode)?;
+    pub(super) fn encode_window_batch(&mut self, windows: &[ChunkWindow]) -> Result<Tensor> {
+        // CUDA encodes one window at a time.
+        let batch_size = if should_microbatch_encoder(&self.setup.resolved_device, windows.len()) {
+            1
+        } else {
+            windows.len().max(1)
+        };
+        let mut encoded = Vec::with_capacity(windows.len().div_ceil(batch_size));
+        for batch in windows.chunks(batch_size) {
+            let mel = self.mel_tensor_batch(batch)?;
             let started = std::time::Instant::now();
-            let features = self.model.encode(&mel).map_err(|error| {
+            encoded.push(self.model.encode(&mel).map_err(|error| {
                 model_output_mismatch(format!("Whisper encoder failed: {error}"))
-            })?;
+            })?);
             self.encoder_duration_seconds += started.elapsed().as_secs_f64();
-            encoded.push(features);
+            self.encoded_window_count += batch.len();
         }
-        let encoded = encoded.iter().collect::<Vec<_>>();
+        if encoded.len() == 1 {
+            return Ok(encoded.remove(0));
+        }
         Tensor::cat(&encoded, 0).map_err(|error| {
             model_output_mismatch(format!("failed to stack Whisper encoder features: {error}"))
         })
     }
 
-    pub(super) fn mel_tensor_batch(
-        &self,
-        windows: &[ChunkWindow],
-        feature_extractor_mode: WhisperFeatureExtractorMode,
-    ) -> Result<Tensor> {
+    pub(super) fn mel_tensor_batch(&self, windows: &[ChunkWindow]) -> Result<Tensor> {
         let n_mel = self.model.config().num_mel_bins;
         let mut features = Vec::with_capacity(windows.len() * n_mel * whisper::N_FRAMES);
         for window in windows {
-            match feature_extractor_mode {
-                WhisperFeatureExtractorMode::Legacy => {
-                    let mel = whisper::audio::pcm_to_mel(
-                        self.model.config(),
-                        &window.samples,
-                        &self.mel_filters,
-                    );
-                    let mel_frames = mel.len() / n_mel;
-                    for mel_index in 0..n_mel {
-                        let row_start = mel_index * mel_frames;
-                        let available = mel_frames.min(whisper::N_FRAMES);
-                        features.extend_from_slice(&mel[row_start..row_start + available]);
-                        if available < whisper::N_FRAMES {
-                            features
-                                .extend(std::iter::repeat_n(0.0, whisper::N_FRAMES - available));
-                        }
-                    }
-                }
-                WhisperFeatureExtractorMode::Transformers => {
-                    features.extend(transformers_whisper_pcm_to_mel(
-                        self.model.config(),
-                        &window.samples,
-                        &self.transformers_mel_filters,
-                    ));
-                }
-            }
+            features.extend(pcm_to_log_mel(
+                self.model.config(),
+                &window.samples,
+                &self.mel_filters,
+            ));
         }
         let mel = Tensor::from_vec(
             features,
@@ -1025,6 +667,7 @@ impl CandleWhisperSession {
             attempted_temperatures,
             no_speech_rejected,
             compression_rejected,
+            thresholds_failed,
         } = decoded;
         let decoded_text = decode_text_tokens(&self.tokenizer, &token_ids)?;
         let mut diagnostics = WhisperDecodeDiagnostics {
@@ -1050,6 +693,7 @@ impl CandleWhisperSession {
             attempted_temperatures,
             no_speech_rejected,
             compression_rejected,
+            thresholds_failed,
             ..WhisperDecodeDiagnostics::default()
         };
         generation_stats.extend(&mut diagnostics);
@@ -1069,6 +713,43 @@ impl CandleWhisperSession {
                 diagnostics,
             }),
         }
+    }
+}
+
+/// The session as the model behind the timing modes, with one request's decode settings.
+struct SessionWindowDecoder<'a> {
+    session: &'a mut CandleWhisperSession,
+    decode: &'a CandleWhisperDecodeRequestConfig,
+}
+
+impl WhisperWindowDecoder for SessionWindowDecoder<'_> {
+    type Encoded = Tensor;
+
+    fn encode(&mut self, windows: &[ChunkWindow]) -> Result<Tensor> {
+        self.session.encode_window_batch(windows)
+    }
+
+    fn decode(
+        &mut self,
+        encoded: &Tensor,
+        rows: &[usize],
+        mode: WhisperDecodeMode,
+        attempts: WhisperAttempts,
+        preceding_tokens: &[u32],
+    ) -> Result<Vec<WhisperDecodeOutput>> {
+        let mut decode = self.decode.clone();
+        if attempts == WhisperAttempts::First {
+            decode.search.temperature_schedule.truncate(1);
+        }
+        decode
+            .initial_prompt_tokens
+            .extend_from_slice(preceding_tokens);
+        let features = select_feature_rows(encoded, rows)?;
+        self.session
+            .decode_tokens_batch(&features, rows.len(), mode, &decode)?
+            .into_iter()
+            .map(|decoded| self.session.tokens_to_decode_output(decoded, mode))
+            .collect()
     }
 }
 
@@ -1106,9 +787,11 @@ const MAX_TAIL_RESUMPTIONS: usize = 4;
 /// closed before it are kept. `decode_tail` also receives the tokens of those segments: the tail
 /// is a few seconds from the middle of a sentence, and Whisper hears it better with the
 /// preceding text as its prompt. The result holds all segments on the time axis of `samples`. A
-/// tail decode without usable timestamps contributes one segment that spans the tail. Without
-/// this, a speech chunk that ends inside an utterance loses the part of that utterance it
-/// contains: the next chunk starts after it.
+/// tail decode without usable timestamps contributes one segment that spans the tail, and a
+/// segment that a tail decode ends after the audio ends there instead: on a tail of under a
+/// second Whisper places the end of its text up to seconds late. Without this, a speech chunk
+/// that ends inside an utterance loses the part of that utterance it contains: the next chunk
+/// starts after it.
 pub(super) fn decode_unread_tails(
     samples: &[f32],
     first: WhisperDecodeOutput,
@@ -1139,6 +822,7 @@ pub(super) fn decode_unread_tails(
         diagnostics
             .attempted_temperatures
             .extend(decoded.diagnostics.attempted_temperatures.iter().copied());
+        diagnostics.thresholds_failed |= decoded.diagnostics.thresholds_failed;
         diagnostics.resumed_tail_count += 1;
         offset = tail_offset;
         current = decoded;
@@ -1147,18 +831,24 @@ pub(super) fn decode_unread_tails(
         return Ok(current);
     }
     let offset_seconds = offset as f64 / sample_rate;
+    let audio_seconds = samples.len() as f64 / sample_rate;
     if current.window.segments.is_empty() {
         let text = current.window.text.trim();
         if !text.is_empty() {
             segments.push(WhisperDecodedSegment {
                 text: text.to_string(),
                 start_seconds: offset_seconds,
-                end_seconds: samples.len() as f64 / sample_rate,
+                end_seconds: audio_seconds,
                 token_ids: current.diagnostics.decoded_token_ids.clone(),
             });
         }
     } else {
-        segments.extend(shifted(current.window.segments, offset_seconds));
+        segments.extend(
+            shifted(current.window.segments, offset_seconds).map(|mut segment| {
+                segment.end_seconds = segment.end_seconds.min(audio_seconds);
+                segment
+            }),
+        );
     }
     token_ids.extend_from_slice(&current.diagnostics.decoded_token_ids);
     diagnostics.decoded_token_ids = token_ids;

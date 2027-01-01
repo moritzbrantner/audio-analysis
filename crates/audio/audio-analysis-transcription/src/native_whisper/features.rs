@@ -19,6 +19,21 @@ pub(super) struct ChunkWindow {
 }
 
 impl ChunkWindow {
+    /// A window over all of `samples`, for audio decoded apart from a speech chunk.
+    pub(super) fn standalone(samples: &[f32]) -> Self {
+        let seconds = samples.len() as f64 / whisper::SAMPLE_RATE as f64;
+        Self {
+            samples: samples.to_vec(),
+            chunk_start_seconds: 0.0,
+            local_start_seconds: 0.0,
+            local_end_seconds: seconds,
+            global_start_seconds: 0.0,
+            global_end_seconds: seconds,
+            speech_start_seconds: 0.0,
+            speech_end_seconds: seconds,
+        }
+    }
+
     /// Global range transcript timestamps from this window may occupy: the
     /// window intersected with its unpadded speech chunk. The context padding
     /// is decoder input only; WhisperX likewise clips each chunk's segments to
@@ -84,41 +99,10 @@ fn seconds_to_index(seconds: f64, sample_rate: u32, limit: usize) -> usize {
         .clamp(0.0, limit as f64) as usize
 }
 
+/// The mel filters Whisper is trained on: librosa's Slaney scale with area normalization, as
+/// OpenAI Whisper's `mel_filters` (`whisper/audio.py`) and Transformers' `WhisperFeatureExtractor`
+/// load them. Row-major, one row per mel bin.
 pub(super) fn mel_filter_bank(n_mels: usize, n_fft: usize, sample_rate: usize) -> Vec<f32> {
-    let n_freqs = n_fft / 2 + 1;
-    let min_mel = hz_to_mel(0.0);
-    let max_mel = hz_to_mel(sample_rate as f32 / 2.0);
-    let mel_points = (0..n_mels + 2)
-        .map(|index| min_mel + (max_mel - min_mel) * index as f32 / (n_mels + 1) as f32)
-        .map(mel_to_hz)
-        .collect::<Vec<_>>();
-    let fft_freqs = (0..n_freqs)
-        .map(|index| sample_rate as f32 * index as f32 / n_fft as f32)
-        .collect::<Vec<_>>();
-    let mut filters = vec![0.0; n_mels * n_freqs];
-    for mel_index in 0..n_mels {
-        let lower = mel_points[mel_index];
-        let center = mel_points[mel_index + 1];
-        let upper = mel_points[mel_index + 2];
-        for (freq_index, freq) in fft_freqs.iter().enumerate() {
-            let value = if *freq < lower || *freq > upper {
-                0.0
-            } else if *freq <= center {
-                (*freq - lower) / (center - lower).max(f32::EPSILON)
-            } else {
-                (upper - *freq) / (upper - center).max(f32::EPSILON)
-            };
-            filters[mel_index * n_freqs + freq_index] = value.max(0.0);
-        }
-    }
-    filters
-}
-
-pub(super) fn transformers_mel_filter_bank(
-    n_mels: usize,
-    n_fft: usize,
-    sample_rate: usize,
-) -> Vec<f32> {
     let n_freqs = n_fft / 2 + 1;
     let min_mel = whisper_slaney_hz_to_mel(0.0);
     let max_mel = whisper_slaney_hz_to_mel(sample_rate as f32 / 2.0);
@@ -142,8 +126,6 @@ pub(super) fn transformers_mel_filter_bank(
             } else {
                 (upper - *freq) / (upper - center).max(f32::EPSILON)
             };
-            // Transformers Whisper uses librosa/Slaney area normalization.
-            // Keep the row-major layout expected by candle's pcm_to_mel.
             let area_normalization = 2.0 / (upper - lower).max(f32::EPSILON);
             filters[mel_index * n_freqs + freq_index] = value.max(0.0) * area_normalization;
         }
@@ -151,15 +133,9 @@ pub(super) fn transformers_mel_filter_bank(
     filters
 }
 
-fn hz_to_mel(hz: f32) -> f32 {
-    2595.0 * (1.0 + hz / 700.0).log10()
-}
-
-fn mel_to_hz(mel: f32) -> f32 {
-    700.0 * (10_f32.powf(mel / 2595.0) - 1.0)
-}
-
-pub(super) fn transformers_whisper_pcm_to_mel(
+/// Whisper's log-mel spectrogram of one window, as `WhisperFeatureExtractor` computes it:
+/// `num_mel_bins` rows of `N_FRAMES` values, row-major.
+pub(super) fn pcm_to_log_mel(
     config: &whisper::Config,
     samples: &[f32],
     filters: &[f32],

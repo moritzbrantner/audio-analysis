@@ -208,20 +208,23 @@ pub(super) fn timestamp_seconds(token_id: u32, spec: &WhisperTimestampSpec) -> O
         .then(|| (token_id - spec.begin_token_id) as f64 * spec.seconds_per_token)
 }
 
+/// The timestamp rules of OpenAI Whisper's `ApplyTimestampRules` (`whisper/decoding.py`), which
+/// Transformers' `WhisperTimeStampLogitsProcessor` copies. `generated` holds the tokens sampled
+/// after the prompt. The caller suppresses `<|notimestamps|>`.
 pub(super) fn apply_timestamp_logit_rules(
     logits: &mut [f32],
     generated: &[u32],
     spec: &WhisperTimestampSpec,
     eos: u32,
-) -> Result<()> {
+    max_initial_timestamp_index: u32,
+) {
     let begin = spec.begin_token_id;
     let end = spec.end_token_id;
-    let last_was_timestamp = generated
-        .last()
-        .is_some_and(|token| timestamp_seconds(*token, spec).is_some());
-    let penultimate_was_timestamp = generated
-        .get(generated.len().saturating_sub(2))
-        .is_none_or(|token| timestamp_seconds(*token, spec).is_some());
+    let is_timestamp = |token: &u32| timestamp_seconds(*token, spec).is_some();
+    let last_was_timestamp = generated.last().is_some_and(is_timestamp);
+    let penultimate_was_timestamp =
+        generated.len() < 2 || is_timestamp(&generated[generated.len() - 2]);
+    // "timestamps have to appear in pairs, except directly before EOT"
     if last_was_timestamp {
         if penultimate_was_timestamp {
             suppress_range(logits, begin, end);
@@ -229,17 +232,23 @@ pub(super) fn apply_timestamp_logit_rules(
             suppress_range(logits, 0, eos);
         }
     }
+    // "timestamps shouldn't decrease; [...] also force each segment to have a nonzero length":
+    // only the timestamp that ends a segment may be repeated, to start the next one.
+    if let Some(last_timestamp) = generated.iter().rev().find(|token| is_timestamp(token)) {
+        let first_allowed = if last_was_timestamp && !penultimate_was_timestamp {
+            *last_timestamp
+        } else {
+            *last_timestamp + 1
+        };
+        suppress_range(logits, begin, first_allowed);
+    }
     if generated.is_empty() {
-        let max_initial_timestamp = begin + (1.0 / spec.seconds_per_token).round() as u32;
-        suppress_range(logits, max_initial_timestamp + 1, end);
+        // "suppress generating non-timestamp tokens at the beginning"
+        suppress_range(logits, 0, begin);
+        // "apply the `max_initial_timestamp` option"
+        suppress_range(logits, begin + max_initial_timestamp_index + 1, end);
     }
-    if let Some(last_timestamp) = generated
-        .iter()
-        .rev()
-        .find(|token| timestamp_seconds(**token, spec).is_some())
-    {
-        suppress_range(logits, begin, *last_timestamp);
-    }
+    // "if sum of probability over timestamps is above any other token, sample timestamp"
     let timestamp_logprob = logsumexp_range(logits, begin, end);
     let max_text_logprob = max_finite_range(logits, 0, begin);
     if let (Some(timestamp_logprob), Some(max_text_logprob)) = (timestamp_logprob, max_text_logprob)
@@ -248,7 +257,6 @@ pub(super) fn apply_timestamp_logit_rules(
             suppress_range(logits, 0, begin);
         }
     }
-    Ok(())
 }
 
 pub(super) fn suppress_token(logits: &mut [f32], token: u32) {
@@ -361,9 +369,19 @@ pub(super) fn has_stable_timestamp_segments(
             .is_some_and(|segment| segment.end_seconds >= audio_duration * 0.85)
 }
 
+/// The text of `token_ids`. Timestamp tokens are left out, as in OpenAI Whisper's
+/// `Tokenizer.decode`: the tokenizer files of some models do not mark them as special.
 pub(super) fn decode_text_tokens(tokenizer: &Tokenizer, token_ids: &[u32]) -> Result<String> {
+    let text_tokens = match optional_whisper_timestamp_spec(tokenizer)? {
+        Some(spec) => token_ids
+            .iter()
+            .copied()
+            .filter(|token| timestamp_seconds(*token, &spec).is_none())
+            .collect(),
+        None => token_ids.to_vec(),
+    };
     tokenizer
-        .decode(token_ids, true)
+        .decode(&text_tokens, true)
         .map(clean_decoded_text)
         .map_err(|error| model_output_mismatch(format!("failed to decode Whisper tokens: {error}")))
 }

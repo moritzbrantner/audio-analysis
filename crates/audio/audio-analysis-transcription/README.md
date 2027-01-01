@@ -82,8 +82,18 @@ against Python `silero-vad` 6.2.1 `get_speech_timestamps` with the same model
 (see the ignored `real_silero_stream_matches_the_finite_provider` test).
 
 Native Whisper tries model timestamp tokens automatically when the tokenizer
-defines Whisper timestamp metadata. If timestamp decoding does not produce
-bounded text segments, it falls back to chunk/window segment timing. When the
+defines Whisper timestamp metadata. The prompt and the timestamp rules are those
+of OpenAI Whisper: an English-only model gets no language and no task token,
+and the first decoded token is a timestamp. Log-mel features use the Slaney,
+area-normalized filters of OpenAI Whisper and Transformers for every mode.
+
+A window is encoded once (`encodedWindowCount` counts the encoder inputs of a
+request). In `auto` the timestamp decode runs at the first temperature only. If
+it fails the decode thresholds or does not produce bounded text segments, the
+same encoder output is decoded as plain text with the whole temperature schedule
+and the segment gets chunk/window timing; `timingFallback` names the reason
+(`timestampDecodeBelowThresholds`, `unstableTimestampSegments` or
+`missingTimestampMetadata`). `timestampTokensRequired` fails instead. When the
 audio of a window stops inside an utterance, Whisper does not transcribe that
 utterance and ends with its start timestamp. Decoding then continues from that
 timestamp, as in OpenAI Whisper's long-form transcription, so a speech chunk is

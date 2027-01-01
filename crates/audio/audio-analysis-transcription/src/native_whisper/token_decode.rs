@@ -22,6 +22,26 @@ fn select_feature_row(audio_features: &Tensor, row_index: usize) -> Result<Tenso
         })
 }
 
+/// The rows `rows` of a batch of encoder outputs, in that order.
+pub(super) fn select_feature_rows(audio_features: &Tensor, rows: &[usize]) -> Result<Tensor> {
+    let failed = |error: candle_core::Error| {
+        model_output_mismatch(format!(
+            "failed to select Whisper encoder rows {rows:?}: {error}"
+        ))
+    };
+    if rows
+        .iter()
+        .copied()
+        .eq(0..audio_features.dim(0).map_err(failed)?)
+    {
+        return Ok(audio_features.clone());
+    }
+    let indices = rows.iter().map(|row| *row as u32).collect::<Vec<_>>();
+    Tensor::new(indices.as_slice(), audio_features.device())
+        .and_then(|indices| audio_features.index_select(&indices, 0))
+        .map_err(failed)
+}
+
 impl CandleWhisperSession {
     pub(super) fn decode_tokens_batch(
         &mut self,
@@ -441,6 +461,7 @@ impl CandleWhisperSession {
                 attempted_temperatures: vec![0.0],
                 no_speech_rejected: false,
                 compression_rejected: false,
+                thresholds_failed: false,
             });
         }
         completed
@@ -485,9 +506,13 @@ impl CandleWhisperSession {
             WhisperDecodeMode::WithoutTimestamps => {
                 suppress_range(logits, spec.begin_token_id, spec.end_token_id);
             }
-            WhisperDecodeMode::TimestampTokens => {
-                apply_timestamp_logit_rules(logits, generated, &spec, self.eos_token_id()?)?;
-            }
+            WhisperDecodeMode::TimestampTokens => apply_timestamp_logit_rules(
+                logits,
+                generated,
+                &spec,
+                self.eos_token_id()?,
+                self.generation.max_initial_timestamp_index(),
+            ),
         }
         Ok(())
     }
@@ -589,22 +614,32 @@ impl CandleWhisperSession {
     ) -> Result<Vec<u32>> {
         let decoder_start = Self::decoder_start_token_id(generation, tokenizer)?;
         let mut tokens = vec![decoder_start];
-        if let Some(language) = language {
-            let token = Self::language_token_id(generation, tokenizer, language).ok_or_else(|| {
-                invalid_request(format!(
-                    "Whisper generation config/tokenizer does not define language token `{language}`"
-                ))
-            })?;
-            tokens.push(token);
+        // OpenAI Whisper's `get_tokenizer` gives an English-only model neither language nor
+        // task, so its `sot_sequence` is the start token alone.
+        if generation.is_multilingual() {
+            if let Some(language) = language {
+                let token = Self::language_token_id(generation, tokenizer, language).ok_or_else(|| {
+                    invalid_request(format!(
+                        "Whisper generation config/tokenizer does not define language token `{language}`"
+                    ))
+                })?;
+                tokens.push(token);
+            }
+            let task_token = Self::task_token_id(generation, tokenizer, task.as_whisper_task())
+                .ok_or_else(|| {
+                    invalid_request(format!(
+                        "Whisper generation config/tokenizer is missing {} task token",
+                        task.as_whisper_task()
+                    ))
+                })?;
+            tokens.push(task_token);
+        } else if task == TranscriptionTask::Translate
+            || language.is_some_and(|language| !language.trim().eq_ignore_ascii_case("en"))
+        {
+            return Err(invalid_request(
+                "an English-only Whisper model transcribes English: it takes no other language and does not translate",
+            ));
         }
-        let task_token = Self::task_token_id(generation, tokenizer, task.as_whisper_task())
-            .ok_or_else(|| {
-                invalid_request(format!(
-                    "Whisper generation config/tokenizer is missing {} task token",
-                    task.as_whisper_task()
-                ))
-            })?;
-        tokens.push(task_token);
         let no_timestamps = token_id(tokenizer, whisper::NO_TIMESTAMPS_TOKEN);
         if mode == WhisperDecodeMode::WithoutTimestamps {
             tokens.push(no_timestamps.ok_or_else(|| {
@@ -733,6 +768,7 @@ pub(super) fn apply_active_row_decisions(
                 attempted_temperatures: vec![0.0],
                 no_speech_rejected: false,
                 compression_rejected: false,
+                thresholds_failed: false,
             });
         } else {
             active.row.accept(next);

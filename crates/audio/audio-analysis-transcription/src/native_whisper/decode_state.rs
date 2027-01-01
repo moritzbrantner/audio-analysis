@@ -30,6 +30,36 @@ pub(super) struct GenerationConfig {
     pub(super) suppress_tokens: Vec<u32>,
     #[serde(default)]
     pub(super) begin_suppress_tokens: Vec<u32>,
+    /// `false` for the English-only models. Configurations older than the field leave it out;
+    /// [`GenerationConfig::resolve_multilingual`] then decides by the vocabulary size.
+    #[serde(default)]
+    pub(super) is_multilingual: Option<bool>,
+    #[serde(default)]
+    pub(super) max_initial_timestamp_index: Option<u32>,
+}
+
+/// OpenAI Whisper's `max_initial_timestamp` default of one second, in timestamp tokens.
+const DEFAULT_MAX_INITIAL_TIMESTAMP_INDEX: u32 = 50;
+
+/// Vocabulary size from which OpenAI Whisper treats a model as multilingual (`model.py`,
+/// `is_multilingual`).
+const MULTILINGUAL_VOCABULARY_SIZE: usize = 51_865;
+
+impl GenerationConfig {
+    /// Fills in [`Self::is_multilingual`] for a configuration that does not state it.
+    pub(super) fn resolve_multilingual(&mut self, vocabulary_size: usize) {
+        self.is_multilingual
+            .get_or_insert(vocabulary_size >= MULTILINGUAL_VOCABULARY_SIZE);
+    }
+
+    pub(super) fn is_multilingual(&self) -> bool {
+        self.is_multilingual.unwrap_or(true)
+    }
+
+    pub(super) fn max_initial_timestamp_index(&self) -> u32 {
+        self.max_initial_timestamp_index
+            .unwrap_or(DEFAULT_MAX_INITIAL_TIMESTAMP_INDEX)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +147,9 @@ pub(super) struct WhisperDecodeDiagnostics {
     pub(super) attempted_temperatures: Vec<f64>,
     pub(super) no_speech_rejected: bool,
     pub(super) compression_rejected: bool,
+    /// The kept attempt of this decode, or of one of its resumed tails, failed the no-speech,
+    /// log-probability or compression threshold.
+    pub(super) thresholds_failed: bool,
     /// Decodes that continued this window from the start of an unread tail.
     pub(super) resumed_tail_count: usize,
 }
@@ -182,6 +215,8 @@ pub(super) struct WhisperTokenDecodeResult {
     pub(super) attempted_temperatures: Vec<f64>,
     pub(super) no_speech_rejected: bool,
     pub(super) compression_rejected: bool,
+    /// The kept attempt was not accepted by the thresholds.
+    pub(super) thresholds_failed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,6 +319,7 @@ pub(super) fn finish_temperature_fallback(
 ) -> WhisperTokenDecodeResult {
     let attempted_temperatures = attempts.iter().map(|attempt| attempt.temperature).collect();
     let mut selected = select_fallback_attempt(config, attempts);
+    let thresholds_failed = selected.decision != WhisperFallbackAttemptDecision::Accept;
     let no_speech_rejected = selected.decision == WhisperFallbackAttemptDecision::RejectNoSpeech;
     // Exhausted temperature fallback otherwise returns the best *failed* attempt.
     // That preserves fabricated repetition loops, even though every candidate
@@ -306,6 +342,7 @@ pub(super) fn finish_temperature_fallback(
         attempted_temperatures,
         no_speech_rejected,
         compression_rejected,
+        thresholds_failed,
     }
 }
 

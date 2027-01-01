@@ -510,6 +510,26 @@ mod tests {
         })
     }
 
+    /// [`steady_kick_track`] with a closed hi-hat halfway between the kicks:
+    /// 4 ms of a 6 kHz sine that decays linearly.
+    fn kick_and_offbeat_hat_track(sample_rate: u32, bpm: f64, seconds: f64) -> Vec<f32> {
+        let mut samples = steady_kick_track(sample_rate, bpm, seconds);
+        let rate = sample_rate as f64;
+        let hat_samples = (0.004 * rate) as usize;
+        for offbeat in 0.. {
+            let start = ((0.25 + (offbeat as f64 + 0.5) * 60.0 / bpm) * rate).round() as usize;
+            if start + hat_samples > samples.len() {
+                break;
+            }
+            for offset in 0..hat_samples {
+                let decay = 1.0 - offset as f64 / hat_samples as f64;
+                let wave = (std::f64::consts::TAU * 6_000.0 * offset as f64 / rate).sin();
+                samples[start + offset] += (0.25 * decay * wave) as f32;
+            }
+        }
+        samples
+    }
+
     /// Compound metre: every third kick is a beat, the two between are a
     /// fraction `weak` as loud.
     fn triplet_kick_track(sample_rate: u32, beat_bpm: f64, seconds: f64, weak: f64) -> Vec<f32> {
@@ -586,6 +606,28 @@ mod tests {
         }));
         assert!(misses.is_empty(), "{misses:#?}");
     }
+
+    #[test]
+    fn a_hat_between_the_kicks_does_not_move_the_tempo_to_two_thirds() {
+        // The hat halves the period of the onsets, so a pulse at three halves
+        // of the beat lands on an onset every time, on a kick and on a hat in
+        // turn (#314).
+        let misses = tempo_misses(
+            [
+                (48_000, 174.0, 120.0),
+                (48_000, 192.0, 30.0),
+                (44_100, 180.0, 120.0),
+                (44_100, 196.0, 30.0),
+            ]
+            .into_iter()
+            .map(|(sample_rate, bpm, seconds)| {
+                let samples = kick_and_offbeat_hat_track(sample_rate, bpm, seconds);
+                (sample_rate, bpm, samples)
+            }),
+        );
+        assert!(misses.is_empty(), "{misses:#?}");
+    }
+
     #[test]
     fn whole_track_bpm_represents_an_accelerating_pcm_beat_schedule() {
         let sample_rate = 8_000;

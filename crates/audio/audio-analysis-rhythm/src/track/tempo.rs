@@ -361,11 +361,7 @@ fn apply_low_band_periodicity(
     // quarter-note family. Bound low-band influence by measured periodicity:
     // weak or absent periodicity leaves the mixed/path evidence dominant.
     for candidate in candidates {
-        let low_support = low_candidates
-            .iter()
-            .filter(|other| same_octave_tempo_family(candidate.bpm, other.bpm))
-            .map(|other| other.autocorrelation_score)
-            .fold(0.0_f32, f32::max);
+        let low_support = family_periodicity(candidate.bpm, low_candidates);
         candidate.score = (1.0 - low_weight) * candidate.score + low_weight * low_support;
     }
 }
@@ -387,14 +383,54 @@ fn apply_tactus_prior(candidates: &mut [TempoCandidate]) {
 fn combine_tempo_candidate_scores(candidates: &mut [TempoCandidate]) {
     let evidence = candidates.to_vec();
     for candidate in candidates {
-        let family_autocorrelation = evidence
-            .iter()
-            .filter(|other| same_octave_tempo_family(candidate.bpm, other.bpm))
-            .map(|other| other.autocorrelation_score)
-            .fold(candidate.autocorrelation_score, f32::max);
+        let family_autocorrelation = family_periodicity(candidate.bpm, &evidence);
         candidate.score =
             (0.45 * family_autocorrelation + 0.55 * candidate.beat_support).clamp(0.0, 1.0);
     }
+}
+
+/// Strongest autocorrelation that the pulses of one envelope lend to a tempo:
+/// that of the pulse at `bpm` itself, or of one of its doubles and halves.
+///
+/// An accent on every other beat makes half a tempo repeat more strongly than
+/// the tempo, and a kick on every other beat leaves the low band no pulse at
+/// the tempo at all. So octave relatives share their periodicity, and the
+/// beat path chooses between them.
+///
+/// A relative lends nothing when another pulse divides it in three (or in
+/// any whole number that is no power of two) and repeats more strongly than
+/// the pulse at `bpm` does: the relative is then a multiple of that pulse,
+/// and `bpm` only crosses it, two against three. With
+/// a kick on every beat of 174 BPM and a hat between the kicks, 58 BPM is
+/// every third kick. 116 BPM lands on a kick and a hat in turn: it repeats
+/// less than 174 BPM in the full band and not at all in the low band, and is
+/// not carried by 58 BPM (#314).
+fn family_periodicity(bpm: f32, pulses: &[TempoCandidate]) -> f32 {
+    let own = pulses
+        .iter()
+        .filter(|pulse| (pulse.bpm / bpm).log2().abs() <= FAMILY_TOLERANCE_OCTAVES)
+        .map(|pulse| pulse.autocorrelation_score)
+        .fold(0.0_f32, f32::max);
+    pulses
+        .iter()
+        .filter(|relative| same_octave_tempo_family(bpm, relative.bpm))
+        .filter(|relative| {
+            !pulses.iter().any(|pulse| {
+                pulse.autocorrelation_score > own && subdivides_unevenly(pulse.bpm, relative.bpm)
+            })
+        })
+        .map(|relative| relative.autocorrelation_score)
+        .fold(own, f32::max)
+}
+
+/// Whether `fast_bpm` divides a beat of `slow_bpm` into a whole number of
+/// parts that is no power of two: three, five, six and so on.
+fn subdivides_unevenly(fast_bpm: f32, slow_bpm: f32) -> bool {
+    let parts = fast_bpm / slow_bpm;
+    let whole = parts.round();
+    whole >= 3.0
+        && (parts / whole).log2().abs() <= FAMILY_TOLERANCE_OCTAVES
+        && !same_octave_tempo_family(fast_bpm, slow_bpm)
 }
 
 /// How far, in octaves, two tempos may be from a whole number of octaves
@@ -910,6 +946,105 @@ mod tests {
         assert!((candidates[0].bpm - 122.28).abs() < 0.01);
         assert!((candidates[1].bpm - 59.84).abs() < 0.01);
         assert!(candidates[0].score > candidates[1].score);
+    }
+
+    /// A hypothesis that has only a tempo and an autocorrelation.
+    fn periodicity(bpm: f32, autocorrelation_score: f32) -> TempoCandidate {
+        TempoCandidate {
+            bpm,
+            score: 0.0,
+            autocorrelation_score,
+            beat_support: 0.0,
+        }
+    }
+
+    fn family_autocorrelations(hypotheses: &[TempoCandidate]) -> Vec<f32> {
+        hypotheses
+            .iter()
+            .map(|candidate| family_periodicity(candidate.bpm, hypotheses))
+            .collect()
+    }
+
+    #[test]
+    fn a_pulse_divided_in_three_does_not_carry_its_double() {
+        // A kick on every beat of 174 BPM with a hat between the kicks, 120 s
+        // at 48 kHz (#314): 58 BPM is every third kick, 116 BPM crosses the
+        // kicks and repeats less than they do.
+        let kick_and_hat = [
+            periodicity(116.0, 0.6334),
+            periodicity(58.0, 0.9821),
+            periodicity(174.0, 0.9183),
+            periodicity(87.0, 0.9097),
+        ];
+        assert_eq!(
+            family_autocorrelations(&kick_and_hat),
+            [0.6334, 0.9821, 0.9183, 0.9183]
+        );
+
+        // Without the pulse at three times 58 BPM, or with one that repeats
+        // less than 116 BPM does, 116 BPM is the double of 58 BPM.
+        for weaker_triple in [0.0, 0.6] {
+            let duple = [
+                periodicity(116.0, 0.6334),
+                periodicity(58.0, 0.9821),
+                periodicity(174.0, weaker_triple),
+            ];
+            assert_eq!(family_autocorrelations(&duple)[0], 0.9821);
+        }
+
+        // The low band of the same track holds the kicks alone and has no
+        // pulse at 116 BPM.
+        let kicks = [
+            periodicity(174.0, 0.9849),
+            periodicity(87.0, 0.9831),
+            periodicity(58.0, 0.9736),
+        ];
+        assert_eq!(family_periodicity(116.0, &kicks), 0.0);
+        assert_eq!(family_periodicity(174.0, &kicks), 0.9849);
+        assert_eq!(family_periodicity(87.0, &kicks), 0.9849);
+        assert_eq!(family_periodicity(58.0, &kicks), 0.9736);
+    }
+
+    #[test]
+    fn a_kick_on_every_other_beat_carries_the_beat() {
+        // Nothing in the low band repeats at the beat itself, and nothing
+        // divides the kick's pulse in three.
+        let low_band = [periodicity(60.0, 0.8), periodicity(80.0, 0.3)];
+        assert_eq!(family_periodicity(120.0, &low_band), 0.8);
+        assert_eq!(family_periodicity(100.0, &low_band), 0.0);
+    }
+
+    #[test]
+    fn half_time_accents_still_carry_the_beat() {
+        // The full-band evidence of `vibe-ace` from the DJ oracle corpus,
+        // 129.2 BPM by both oracles: snare and kick alternate, so the beat
+        // repeats at 0.59 of its half. No pulse divides 64.6 BPM in three.
+        let half_time_accents = [
+            periodicity(64.600, 0.5448),
+            periodicity(129.199, 0.3232),
+            periodicity(86.133, 0.2141),
+            periodicity(103.359, 0.1648),
+            periodicity(172.266, 0.0982),
+            periodicity(215.332, 0.0293),
+        ];
+        assert_eq!(family_autocorrelations(&half_time_accents)[1], 0.5448);
+    }
+
+    #[test]
+    fn only_whole_numbers_outside_the_octaves_divide_unevenly() {
+        assert!(subdivides_unevenly(174.0, 58.0));
+        assert!(subdivides_unevenly(161.499, 55.570));
+        assert!(subdivides_unevenly(200.0, 40.0));
+        for (fast, slow) in [
+            (116.0, 58.0),
+            (232.0, 58.0),
+            (58.0, 58.0),
+            (58.0, 174.0),
+            (145.0, 58.0),
+            (165.441, 61.813),
+        ] {
+            assert!(!subdivides_unevenly(fast, slow), "{fast} over {slow}");
+        }
     }
 
     /// A hypothesis whose three scores are all `score`.
